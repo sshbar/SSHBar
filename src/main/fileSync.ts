@@ -10,6 +10,15 @@ import type { SnippetStore } from './store/snippets'
 import { syncVault, type VaultStores } from '../shared/vaultSync'
 import { WrongPasswordError, decryptVault, deriveKey, encryptVault, newKdf, parseEnvelope, type KdfParams } from './vaultFile'
 
+/** Far above any real sync file (thousands of hosts with keys), far below what would hurt to read. */
+export const MAX_SYNC_FILE_BYTES = 32 * 1024 * 1024
+
+async function readSyncFile(path: string): Promise<string> {
+  const { size } = await fs.stat(path)
+  if (size > MAX_SYNC_FILE_BYTES) throw new Error(`${basename(path)} is ${Math.round(size / 1024 / 1024)} MB, too large for an SSHbar sync file`)
+  return fs.readFile(path, 'utf8')
+}
+
 /**
  * Serverless sync: every device reads and writes one encrypted JSON file that lives in a folder
  * the user already syncs (Dropbox, OneDrive, iCloud, Syncthing, Proton Drive, a NAS share…).
@@ -79,7 +88,7 @@ export class FileSync {
     if (!exists && !opts.create) throw new Error(`No sync file at ${opts.path}`)
     if (exists) {
       // never overwrite an existing file: it must open with this password and is then merged
-      const env = parseEnvelope(await fs.readFile(opts.path, 'utf8'))
+      const env = parseEnvelope(await readSyncFile(opts.path))
       const key = await deriveKey(opts.password, env.kdf)
       decryptVault(env, key)
       this.keyCache = { salt: env.kdf.salt, key }
@@ -188,7 +197,7 @@ export class FileSync {
     try {
       let text: string | undefined
       try {
-        text = await fs.readFile(s.path, 'utf8')
+        text = await readSyncFile(s.path)
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
       }
@@ -212,6 +221,7 @@ export class FileSync {
             snippets: this.deps.snippets,
             secrets: {
               getAll: (id) => this.deps.secrets.getAll(id),
+              unreadable: (id) => this.deps.secrets.unreadable(id),
               set: (id, kind, value) => this.deps.secrets.set(id, kind, value),
               remove: (id, kind) => this.deps.secrets.remove(id, kind),
               removeHost: (id) => this.deps.secrets.removeHost(id),
@@ -282,7 +292,7 @@ export class FileSync {
     this.debounce = setTimeout(async () => {
       const s = this.deps.settings.get().fileSync
       if (!s.enabled || !this.password) return
-      const text = await fs.readFile(s.path, 'utf8').catch(() => undefined)
+      const text = await readSyncFile(s.path).catch(() => undefined)
       if (text !== undefined && sha(text) !== this.lastSeen) void this.sync()
     }, delayMs)
   }

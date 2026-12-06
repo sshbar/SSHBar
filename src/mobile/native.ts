@@ -38,7 +38,7 @@ export interface SshBridgePlugin {
   readText(o: { name: string }): Promise<{ data: string | null }>
   writeText(o: { name: string; data: string }): Promise<void>
   /** Values encrypted with a key held in the Android Keystore */
-  secureGet(o: { key: string }): Promise<{ value: string | null }>
+  secureGet(o: { key: string }): Promise<{ value: string | null; unreadable?: boolean }>
   secureSet(o: { key: string; value: string }): Promise<void>
   secureRemove(o: { key: string }): Promise<void>
   clipboardRead(): Promise<{ text: string }>

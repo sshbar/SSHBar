@@ -33,9 +33,13 @@ export function encodePayload(p: SyncPayload): string {
   return json.length > 4000 ? 'gz1:' + gzipSync(Buffer.from(json)).toString('base64') : json
 }
 
+/** Far above any real host list. */
+const MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
+
 export function decodePayload(s: string | undefined): SyncPayload {
   if (!s) return { v: 1, at: 0, hosts: [], deleted: {}, snippets: [], snippetsDeleted: {} }
-  const json = s.startsWith('gz1:') ? gunzipSync(Buffer.from(s.slice(4), 'base64')).toString('utf8') : s
+  // the note may sit in a shared vault: don't let a small gzip bomb expand without limit
+  const json = s.startsWith('gz1:') ? gunzipSync(Buffer.from(s.slice(4), 'base64'), { maxOutputLength: MAX_PAYLOAD_BYTES }).toString('utf8') : s
   const raw = JSON.parse(json) as Partial<SyncPayload>
   const hosts: Host[] = []
   for (const h of raw.hosts ?? []) {

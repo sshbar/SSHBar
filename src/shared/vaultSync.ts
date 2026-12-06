@@ -168,6 +168,8 @@ export interface VaultStores {
   snippets?: { list(): Snippet[]; tombstones(): Record<string, number>; replaceAll(items: Snippet[], deleted: Record<string, number>): Promise<void> }
   secrets: {
     getAll(hostId: string): Promise<HostSecrets>
+    /** kinds saved for the host that can't be decrypted any more (keychain reset, restored backup) */
+    unreadable?(hostId: string): Promise<SecretKind[]>
     set(hostId: string, kind: SecretKind, value: string): Promise<void>
     remove(hostId: string, kind: SecretKind): Promise<void>
     removeHost(hostId: string): Promise<void>
@@ -224,14 +226,20 @@ export async function syncVault<K>(opts: {
     key = await codec.keyFor(kdf)
   }
 
-  const include = opts.includeSecrets
+  // Only a secret store we can read says anything about secrets. When it is unavailable (Linux
+  // without a keyring) or an entry no longer decrypts, "nothing saved here" must not win over the
+  // file: that would delete the passwords and keys on every other device.
+  const include = opts.includeSecrets && (await stores.secrets.available())
   const localHosts = stores.hosts.list()
   const local = { hosts: localHosts, deleted: stores.hosts.tombstones() }
-  const mine: Record<string, HostSecrets> = {}
+  const mine: Record<string, HostSecrets> = Object.create(null)
+  const unreadable: Record<string, SecretKind[]> = Object.create(null)
   if (include) {
     for (const h of localHosts) {
       const s = await stores.secrets.getAll(h.id)
       if (Object.keys(s).length) mine[h.id] = s
+      const bad = (await stores.secrets.unreadable?.(h.id)) ?? []
+      if (bad.length) unreadable[h.id] = bad
     }
   }
   const merged = mergeHosts(local, remote, at)
@@ -242,15 +250,19 @@ export async function syncVault<K>(opts: {
   // secrets follow the winning version of each host; on a tie (same version) keep the union
   const localById = new Map(localHosts.map((h) => [h.id, h]))
   const remoteById = new Map(remote.hosts.map((h) => [h.id, h]))
-  const secrets: Record<string, HostSecrets> = {}
+  const secrets: Record<string, HostSecrets> = Object.create(null)
   for (const h of merged.hosts) {
     const l = localById.get(h.id)?.updatedAt
     const r = remoteById.get(h.id)?.updatedAt
+    const fromFile = remote.secrets[h.id] ?? {}
     let chosen: HostSecrets
-    if (!include) chosen = remote.secrets[h.id] ?? {}
-    else if (l !== undefined && r !== undefined && l === r) chosen = { ...(remote.secrets[h.id] ?? {}), ...(mine[h.id] ?? {}) }
-    else if (l === h.updatedAt) chosen = mine[h.id] ?? {}
-    else chosen = remote.secrets[h.id] ?? {}
+    if (!include) chosen = { ...fromFile }
+    else if (l !== undefined && r !== undefined && l === r) chosen = { ...fromFile, ...(mine[h.id] ?? {}) }
+    else if (l === h.updatedAt) {
+      chosen = { ...(mine[h.id] ?? {}) }
+      // saved here but unreadable: not a deletion, keep the file's copy
+      for (const k of unreadable[h.id] ?? []) if (fromFile[k] && !chosen[k]) chosen[k] = fromFile[k]
+    } else chosen = { ...fromFile }
     if (Object.keys(chosen).length) secrets[h.id] = chosen
   }
 
@@ -276,7 +288,7 @@ export async function syncVault<K>(opts: {
   }
   const mergedIds = new Set(merged.hosts.map((h) => h.id))
   for (const id of localById.keys()) if (!mergedIds.has(id)) await stores.secrets.removeHost(id)
-  if (include && (await stores.secrets.available())) {
+  if (include) {
     for (const h of merged.hosts) {
       const want = secrets[h.id] ?? {}
       const have = mine[h.id] ?? {}

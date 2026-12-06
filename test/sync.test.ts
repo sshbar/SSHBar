@@ -42,3 +42,26 @@ describe('host sync merge', () => {
     expect(dec.hosts[0].port).toBe(22)
   })
 })
+
+describe('size limits on synced data', () => {
+  it('refuses a Proton Pass note that would expand past 32 MB', async () => {
+    const { gzipSync } = await import('node:zlib')
+    const bomb = 'gz1:' + gzipSync(Buffer.alloc(40 * 1024 * 1024, 0x20)).toString('base64')
+    expect(bomb.length).toBeLessThan(200_000)
+    expect(() => decodePayload(bomb)).toThrow(/Cannot create a Buffer larger|maxOutputLength|larger than/i)
+  })
+
+  it('refuses a sync file larger than 32 MB before reading it', async () => {
+    const { mkdtempSync, truncateSync, writeFileSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { FileSync, MAX_SYNC_FILE_BYTES } = await import('../src/main/fileSync')
+    const dir = mkdtempSync(join(tmpdir(), 'sb-big-'))
+    const path = join(dir, 'sshbar-sync.json')
+    writeFileSync(path, '')
+    truncateSync(path, MAX_SYNC_FILE_BYTES + 1)
+    const sync = new FileSync({ hosts: {} as never, secrets: {} as never, settings: { get: () => ({ fileSync: {} }) } as never, snippets: {} as never, onStatus: () => undefined })
+    await expect(sync.enable({ path, password: 'correct horse battery', includeSecrets: false, rememberPassword: false, create: false })).rejects.toThrow(/32 MB, too large/)
+    sync.dispose()
+  })
+})

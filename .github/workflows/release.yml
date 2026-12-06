@@ -25,8 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -49,8 +49,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -82,13 +82,13 @@ jobs:
           sleep 20
           kill -0 "$pid" || { echo "::error::SSHbar.app quit or crashed on start"; exit 1; }
           kill "$pid"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && matrix.platform == 'mac'
         with:
           name: smoke-screenshots-mac
           if-no-files-found: ignore
           path: ${{ runner.temp }}/smoke/*.png
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sshbar-${{ matrix.platform }}
           if-no-files-found: error
@@ -105,16 +105,16 @@ jobs:
     env:
       HAS_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Signing key check
         if: env.HAS_KEY != 'true'
         run: echo "::warning::No ANDROID_KEYSTORE_BASE64 secret — skipping the Android APK (see README → Releases)"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: env.HAS_KEY == 'true'
         with:
           node-version: 24
           cache: npm
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: env.HAS_KEY == 'true'
         with:
           distribution: temurin
@@ -132,19 +132,32 @@ jobs:
         run: npm ci --ignore-scripts
       - if: env.HAS_KEY == 'true'
         run: npm run build:mobile && npx cap sync android
-      - name: Build signed APK
+      # Gradle downloads plugins and libraries while it builds, so it never gets the signing key:
+      # it builds an unsigned APK, and the next step (which fetches nothing) signs it.
+      - name: Build APK (unsigned)
         if: env.HAS_KEY == 'true'
         working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+      - name: Sign APK
+        if: env.HAS_KEY == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           SSHBAR_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           SSHBAR_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          # the release key's certificate: an APK signed with anything else can't update the installed app
+          EXPECTED_CERT: 5fb973803da0961a0931d038d4f0d5f7b4c5ccc441a98743558821cd4954fcc5
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sshbar-release.jks"
-          SSHBAR_KEYSTORE="$RUNNER_TEMP/sshbar-release.jks" ./gradlew assembleRelease --no-daemon
-          rm -f "$RUNNER_TEMP/sshbar-release.jks"
-          mkdir -p ../dist && cp app/build/outputs/apk/release/app-release.apk "../dist/SSHbar-$VERSION-android.apk"
-      - uses: actions/upload-artifact@v7
+          set -euo pipefail
+          KS="$RUNNER_TEMP/sshbar-release.jks"
+          trap 'rm -f "$KS"' EXIT
+          echo "$KEYSTORE_B64" | base64 -d > "$KS"
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          OUT="dist/SSHbar-$VERSION-android.apk"
+          mkdir -p dist
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "${SSHBAR_KEY_ALIAS:-sshbar}"             --ks-pass env:SSHBAR_KEYSTORE_PASSWORD --key-pass env:SSHBAR_KEYSTORE_PASSWORD             --out "$OUT" android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$BT/apksigner" verify --print-certs "$OUT" | tee "$RUNNER_TEMP/certs.txt"
+          grep -q "certificate SHA-256 digest: $EXPECTED_CERT" "$RUNNER_TEMP/certs.txt" || { echo "::error::APK is not signed with the release key"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.HAS_KEY == 'true'
         with:
           name: sshbar-android
@@ -157,8 +170,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # artifact attestations: a signed record that each file was built by this workflow from this tag
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release
           pattern: sshbar-*
@@ -166,7 +183,13 @@ jobs:
       - name: Checksums
         working-directory: release
         run: sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v3
+      # check a download with: gh attestation verify <file> -R sshbar/SSHBar
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        # new to this workflow: a hiccup here must not hold up the release
+        continue-on-error: true
+        with:
+          subject-path: release/*
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: SSHbar ${{ github.ref_name }}
           files: release/*

@@ -53,6 +53,16 @@ export class SecretStore {
     return out
   }
 
+  /** Kinds saved for a host that no longer decrypt (keychain reset, a backup restored on another machine). */
+  async unreadable(hostId: string): Promise<SecretKind[]> {
+    const out: SecretKind[] = []
+    for (const k of ['password', 'key', 'passphrase'] as SecretKind[]) {
+      const enc = this.data.entries[`${hostId}:${k}`]
+      if (enc && (await this.get(hostId, k)) === undefined) out.push(k)
+    }
+    return out
+  }
+
   backend(): Promise<SecretBackendInfo> {
     return this.cipher.info()
   }

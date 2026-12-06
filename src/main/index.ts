@@ -1,8 +1,9 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, safeStorage, session as electronSession, shell, type IpcMainInvokeEvent } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type {
   Host,
   HostInput,
@@ -29,6 +30,7 @@ import { FileSync } from './fileSync'
 import { passRef, type PassSecret } from '../shared/vaultSync'
 import { SnippetStore } from './store/snippets'
 import { checkForUpdate } from '../shared/updateCheck'
+import { isOwnPage } from './appUrl'
 import { installAppImageUpdate, runningAppImage, startAfterExit } from './appImageUpdate'
 import { convertTermix, isTermixExport } from './importers/termix'
 import { RemoteEdits, editorLauncher } from './remoteEdit'
@@ -296,10 +298,12 @@ snippets.onChange((list) => {
 // IPC
 // ---------------------------------------------------------------------------
 
+const RENDERER_FILE = join(__dirname, '../renderer/index.html')
+
+const isAppUrl = (url: string): boolean => isOwnPage(url, process.env.ELECTRON_RENDERER_URL, pathToFileURL(RENDERER_FILE).href)
+
 function isTrustedSender(e: IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
-  const url = e.senderFrame?.url ?? ''
-  const dev = process.env.ELECTRON_RENDERER_URL
-  return url.startsWith('file://') || (!!dev && url.startsWith(dev))
+  return isAppUrl(e.senderFrame?.url ?? '')
 }
 
 function handle<A extends unknown[], R>(channel: string, fn: (...args: A) => R | Promise<R>): void {
@@ -314,8 +318,13 @@ function str(v: unknown): string {
   return v
 }
 
-function strArray(v: unknown): string[] {
-  if (!Array.isArray(v) || !v.every((x) => typeof x === 'string')) throw new Error('Invalid argument')
+function strArray(v: unknown, max = 10_000): string[] {
+  if (!Array.isArray(v) || v.length > max || !v.every((x) => typeof x === 'string')) throw new Error('Invalid argument')
+  return v
+}
+
+function secretKind(v: unknown): SecretKind {
+  if (v !== 'password' && v !== 'key' && v !== 'passphrase') throw new Error('Invalid secret kind')
   return v
 }
 
@@ -345,8 +354,9 @@ function registerIpc(): void {
   handle('hosts:list', () => hosts.list())
   handle('hosts:save', (h: HostInput) => hosts.save(h))
   handle('hosts:remove', async (id: string) => {
-    await hosts.remove(str(id))
-    await secrets.removeHost(id)
+    const hostId = str(id)
+    await hosts.remove(hostId)
+    await secrets.removeHost(hostId)
   })
   handle('hosts:duplicate', async (id: string) => {
     const h = hosts.get(str(id))
@@ -447,12 +457,9 @@ function registerIpc(): void {
 
   // ----- secrets (write-only from the renderer's point of view) -----
   handle('secrets:backend', () => secrets.backend())
-  handle('secrets:set', (hostId: string, kind: SecretKind, value: string) => {
-    if (!['password', 'key', 'passphrase'].includes(kind)) throw new Error('Invalid secret kind')
-    return secrets.set(str(hostId), kind, str(value))
-  })
+  handle('secrets:set', (hostId: string, kind: SecretKind, value: string) => secrets.set(str(hostId), secretKind(kind), str(value)))
   handle('secrets:has', (hostId: string) => secrets.has(str(hostId)))
-  handle('secrets:remove', (hostId: string, kind: SecretKind) => secrets.remove(str(hostId), kind))
+  handle('secrets:remove', (hostId: string, kind: SecretKind) => secrets.remove(str(hostId), secretKind(kind)))
 
   // ----- settings -----
   handle('settings:get', () => settings.get())
@@ -702,8 +709,8 @@ function createWindow(): void {
     return { action: 'deny' }
   })
   win.webContents.on('will-navigate', (e, url) => {
-    const dev = process.env.ELECTRON_RENDERER_URL
-    if (!(dev && url.startsWith(dev))) e.preventDefault()
+    // only the dev server reloads itself; the packaged app never navigates
+    if (!(process.env.ELECTRON_RENDERER_URL && isAppUrl(url))) e.preventDefault()
   })
   // macOS: closing the window keeps the app running, as Mac apps do. Hide it instead of destroying it,
   // so the SSH sessions and port forwards that keep running stay visible when the app is reopened.
@@ -727,7 +734,7 @@ function createWindow(): void {
     win = null
   })
   if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL)
-  else void win.loadFile(join(__dirname, '../renderer/index.html'))
+  else void win.loadFile(RENDERER_FILE)
 }
 
 let quitting = false
@@ -818,6 +825,10 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   if (!isPrimaryInstance) return
+  // the page needs no browser permissions (camera, location, notifications, clipboard reads…):
+  // the clipboard and everything else go through the main process
+  electronSession.defaultSession.setPermissionRequestHandler((_wc, _permission, done) => done(false))
+  electronSession.defaultSession.setPermissionCheckHandler(() => false)
   registerIpc()
   buildMenu()
   // macOS / Linux: the same when the computer shuts down or restarts

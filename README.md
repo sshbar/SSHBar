@@ -209,7 +209,7 @@ Pushing a version tag builds and publishes a release automatically ([`.github/wo
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-GitHub Actions runs the tests, builds Linux (AppImage, .deb), Windows (installer, portable), macOS (DMG for Apple Silicon and Intel, after a smoke test on a Mac) and Android (signed APK) on native runners, and attaches the files and a `SHA256SUMS.txt` to a new release named after the tag.
+GitHub Actions runs the tests, builds Linux (AppImage, .deb), Windows (installer, portable), macOS (DMG for Apple Silicon and Intel, after a smoke test on a Mac) and Android (signed APK) on native runners, and attaches the files and a `SHA256SUMS.txt` to a new release named after the tag. Each file also gets a [build attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations): `gh attestation verify <file> -R sshbar/SSHBar` confirms it was built by this workflow from this repository. The Android signing key is only handed to `apksigner` after Gradle has finished, and the signed APK must match the release certificate. The workflows pin every action to a commit; Dependabot proposes updates monthly.
 
 The APK is signed with the project's release key, supplied as repository secrets (Settings → Secrets and variables → Actions): `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`. Without them the release still publishes, just without the APK. Keep the keystore backed up: updates only install over an app signed with the same key. The version inside the apps comes from the tag. A tag with a suffix such as `v0.2.0-beta.1` is published as a pre-release.
 

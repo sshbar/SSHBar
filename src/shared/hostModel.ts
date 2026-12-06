@@ -56,6 +56,17 @@ export function sanitizeForwards(list: unknown): PortForward[] {
   return out
 }
 
+/**
+ * Host ids key the secret stores ("<id>:<kind>"), which also hold the sync file's master password
+ * ("__sync_file__:password") and Proton Pass copies ("pp:…"). A synced or imported host must not be
+ * able to name one of those, so ids are plain: letters, digits, ".", "_" and "-", starting with a
+ * letter or digit (app-made ids are UUIDs). Anything else maps to a stable plain id, the same on every load.
+ */
+export function safeHostId(v: string): string {
+  const id = v.slice(0, 64)
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) ? id : ('x' + id.replace(/[^A-Za-z0-9._-]/g, '_')).slice(0, 64)
+}
+
 /** Validate and normalise untrusted host data (from the renderer, an import file or a sync payload). */
 export function sanitizeHost(input: Partial<HostInput> & Partial<Host>, now = Date.now()): Host {
   const port = Number(input.port)
@@ -63,8 +74,9 @@ export function sanitizeHost(input: Partial<HostInput> & Partial<Host>, now = Da
   const hostname = str(input.hostname, 255).trim()
   if (!hostname) throw new Error('Hostname is required')
   if (/[\s/\\]/.test(hostname)) throw new Error('Hostname must not contain spaces or slashes')
-  const id = typeof input.id === 'string' && input.id ? input.id.slice(0, 64) : randomUUID()
-  const jumpHostId = str(input.jumpHostId, 64)
+  const id = typeof input.id === 'string' && input.id ? safeHostId(input.id) : randomUUID()
+  const jump = str(input.jumpHostId, 64)
+  const jumpHostId = jump ? safeHostId(jump) : ''
   return {
     id,
     label: str(input.label, 200).trim() || hostname,

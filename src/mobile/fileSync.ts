@@ -246,6 +246,11 @@ export class MobileFileSync {
                 }
                 return out
               },
+              unreadable: async (id) => {
+                const out: SecretKind[] = []
+                for (const k of KINDS) if ((await Native.secureGet({ key: secretKey(id, k) })).unreadable) out.push(k)
+                return out
+              },
               set: (id, k, v) => Native.secureSet({ key: secretKey(id, k), value: v }),
               remove: (id, k) => Native.secureRemove({ key: secretKey(id, k) }),
               removeHost: async (id) => {

@@ -265,7 +265,10 @@ public class SshBridgePlugin extends Plugin {
             c.init(Cipher.DECRYPT_MODE, secretKey(), new GCMParameterSpec(128, blob, 0, 12));
             r.put("value", new String(c.doFinal(blob, 12, blob.length - 12), StandardCharsets.UTF_8));
         } catch (Exception e) {
-            r.put("value", null); // unreadable (e.g. key invalidated): behave as missing
+            // unreadable (e.g. the Keystore key is gone after a backup restore): no value, but say so,
+            // so file sync doesn't take it for a deletion
+            r.put("value", null);
+            r.put("unreadable", true);
         }
         call.resolve(r);
     }

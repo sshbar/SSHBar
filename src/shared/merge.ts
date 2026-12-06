@@ -14,7 +14,7 @@ export function mergeRecords<T extends Versioned>(
   b: { items: T[]; deleted: Record<string, number> },
   now = Date.now()
 ): { items: T[]; deleted: Record<string, number> } {
-  const deleted: Record<string, number> = {}
+  const deleted: Record<string, number> = Object.create(null)
   for (const src of [a.deleted, b.deleted]) {
     for (const [id, at] of Object.entries(src)) {
       if (typeof at === 'number' && now - at < TOMBSTONE_TTL_MS) deleted[id] = Math.max(deleted[id] ?? 0, at)
