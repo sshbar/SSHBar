@@ -829,6 +829,8 @@ p {
 }
 .toast-update {
   border-color: #3ddc9766;
+  /* keeps its size from jumping between available, downloading and installed */
+  min-width: min(360px, calc(100vw - 32px));
 }
 .toast-update > svg {
   color: var(--accent);

@@ -3,7 +3,7 @@
 // check it against the release's SHA256SUMS.txt, and put it where the old one was.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { RELEASES_REPO, parseVersion } from '../shared/updateCheck'
 
@@ -113,11 +113,20 @@ export async function installAppImageUpdate(o: AppImageUpdate): Promise<string> 
 /**
  * Start `appImage` once process `pid` (this app) has exited and released its single-instance lock.
  * Not app.relaunch(): its helper runs from the old AppImage's mount, which is gone once the old app quits.
+ * The helper first closes every file it inherited from this app (Chromium leaves many open across exec):
+ * otherwise the new version would hold the old AppImage's mount, its databases' locks and its sockets.
  * Gives up after a minute if this app is still running, rather than starting a second copy.
  */
-export function startAfterExit(appImage: string, args: string[], pid: number = process.pid): void {
-  const script = 'i=0; while kill -0 "$1" 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && exit 0; sleep 0.2; done; shift; exec "$@"'
-  spawn('/bin/sh', ['-c', script, 'sshbar-restart', String(pid), appImage, ...args], { detached: true, stdio: 'ignore' }).unref()
+export function startAfterExit(appImage: string, args: string[], pid: number = process.pid, shell: string | null = findBash()): void {
+  const wait = 'i=0; while kill -0 "$1" 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && exit 0; sleep 0.2; done; shift; exec "$@"'
+  // dash (Ubuntu's /bin/sh) can't close descriptors above 9, bash can
+  const closeAll = 'for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && eval "exec $n>&-"; done 2>/dev/null; '
+  const script = shell ? closeAll + wait : wait
+  spawn(shell ?? '/bin/sh', ['-c', script, 'sshbar-restart', String(pid), appImage, ...args], { detached: true, stdio: 'ignore', cwd: '/' }).unref()
+}
+
+function findBash(): string | null {
+  return ['/bin/bash', '/usr/bin/bash'].find((p) => existsSync(p)) ?? null
 }
 
 /** Menu entries made for the old file (by AppImageLauncher, Gear Lever, or by hand) start the new one instead. */
