@@ -11,6 +11,8 @@ const noop = () => () => undefined
 const sshOpen = vi.fn(async (_hostId: string, _cols: number, _rows: number, reuse?: string) => reuse ?? 'new-id')
 const sshClose = vi.fn(async (_id: string) => undefined)
 const settingsUpdate = vi.fn(async (patch: object) => ({ autoReconnect: true, confirmClose: true, ...patch }))
+const progress = { cb: null as null | ((p: { received: number; total: number }) => void) }
+const updatesInstall = vi.fn(async (_version: string) => undefined)
 
 ;(globalThis as unknown as { window: unknown }).window = {
   sshbar: {
@@ -34,7 +36,17 @@ const settingsUpdate = vi.fn(async (patch: object) => ({ autoReconnect: true, co
     },
     sftp: { onTransfer: noop, onEdit: noop, clearTransfers: async () => undefined },
     fileSync: { status: async () => null, onStatus: noop },
-    snippets: { list: async () => [], onChanged: noop }
+    snippets: { list: async () => [], onChanged: noop },
+    updates: {
+      canInstall: async () => true,
+      install: updatesInstall,
+      onProgress: (cb: (p: { received: number; total: number }) => void) => {
+        progress.cb = cb
+        return () => {
+          progress.cb = null
+        }
+      }
+    }
   }
 }
 
@@ -203,6 +215,49 @@ describe('renderer store', () => {
       useStore.getState().requestClose('s1', 'close')
       expect(useStore.getState().closing).toBeNull()
       expect(useStore.getState().tabs).toEqual([])
+    })
+  })
+
+  describe('updating the AppImage', () => {
+    const info = { current: '1.0.1', latest: '1.1.0', url: 'https://github.com/sshbar/SSHBar/releases/tag/v1.1.0', available: true, dev: false }
+
+    it('shows progress, then offers a restart; a second click does nothing', async () => {
+      const { useStore } = await import('../src/renderer/src/store')
+      let finish = (): void => undefined
+      updatesInstall.mockImplementationOnce(() => new Promise<undefined>((r) => (finish = () => r(undefined))))
+      await useStore.getState().offerUpdate(info)
+      expect(useStore.getState().canInstallUpdate).toBe(true)
+
+      const done = useStore.getState().installUpdate()
+      expect(useStore.getState().updateInstall).toEqual({ version: '1.1.0', phase: 'downloading', percent: null })
+      progress.cb?.({ received: 50, total: 200 })
+      expect(useStore.getState().updateInstall).toEqual({ version: '1.1.0', phase: 'downloading', percent: 25 })
+      void useStore.getState().installUpdate()
+      expect(updatesInstall).toHaveBeenCalledTimes(1)
+
+      finish()
+      await done
+      expect(updatesInstall).toHaveBeenCalledWith('1.1.0')
+      expect(useStore.getState().updateInstall).toEqual({ version: '1.1.0', phase: 'ready' })
+      expect(progress.cb).toBeNull()
+
+      // checking again from Settings keeps "Restart now" instead of downloading again
+      useStore.getState().dismissUpdate(false)
+      await useStore.getState().offerUpdate(info)
+      expect(useStore.getState().updateInstall?.phase).toBe('ready')
+    })
+
+    it('says why it failed, and lets you try again', async () => {
+      const { useStore } = await import('../src/renderer/src/store')
+      useStore.setState({ updateInstall: null })
+      updatesInstall.mockClear()
+      updatesInstall.mockRejectedValueOnce(new Error("Error invoking remote method 'updates:install': Error: Can't write to /opt"))
+      await useStore.getState().offerUpdate(info)
+      await useStore.getState().installUpdate()
+      expect(useStore.getState().updateInstall).toEqual({ version: '1.1.0', phase: 'failed', message: "Can't write to /opt" })
+      await useStore.getState().installUpdate()
+      expect(updatesInstall).toHaveBeenCalledTimes(2)
+      expect(useStore.getState().updateInstall?.phase).toBe('ready')
     })
   })
 })

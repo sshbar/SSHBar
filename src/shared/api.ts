@@ -165,6 +165,13 @@ export interface SSHbarApi {
   updates: {
     /** Ask GitHub for the newest release. Rejects when offline or rate-limited. */
     check(): Promise<UpdateInfo>
+    /** True for the Linux AppImage, which can replace its own file with a new version. */
+    canInstall(): Promise<boolean>
+    /** Download `version`, check it against the release's checksums and put it in place of this AppImage. */
+    install(version: string): Promise<void>
+    onProgress(cb: (p: { received: number; total: number }) => void): Unsubscribe
+    /** Start the version `install` put in place (asks first if connections are open). */
+    restart(): Promise<void>
   }
 
   /** Resolve the absolute path of a File dropped from the OS. */

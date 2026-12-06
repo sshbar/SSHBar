@@ -277,7 +277,14 @@ export async function createMobileApi(): Promise<SSHbarApi> {
     ui: { contextMenu: async () => null },
 
     updates: {
-      check: async () => checkForUpdate((await Native.appInfo()).version, (url, init) => fetch(url, init))
+      check: async () => checkForUpdate((await Native.appInfo()).version, (url, init) => fetch(url, init)),
+      // Android installs updates itself once the APK is opened
+      canInstall: async () => false,
+      install: async () => {
+        throw new Error('Open the release page to update')
+      },
+      onProgress: () => () => undefined,
+      restart: async () => undefined
     },
 
     pathForFile: () => '',

@@ -74,7 +74,10 @@ export function SettingsView() {
   const checkUpdatesNow = async (): Promise<void> => {
     setUpdateCheck({ busy: true })
     try {
-      setUpdateCheck({ busy: false, info: await api.updates.check() })
+      const info = await api.updates.check()
+      setUpdateCheck({ busy: false, info })
+      // the notice in the corner offers "Update now" where the AppImage can install it
+      if (info.available) void useStore.getState().offerUpdate(info)
     } catch (e) {
       setUpdateCheck({ busy: false, error: errorText(e) })
     }

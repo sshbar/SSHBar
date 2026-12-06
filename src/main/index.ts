@@ -29,6 +29,7 @@ import { FileSync } from './fileSync'
 import { passRef, type PassSecret } from '../shared/vaultSync'
 import { SnippetStore } from './store/snippets'
 import { checkForUpdate } from '../shared/updateCheck'
+import { installAppImageUpdate, runningAppImage } from './appImageUpdate'
 import { convertTermix, isTermixExport } from './importers/termix'
 import { RemoteEdits, editorLauncher } from './remoteEdit'
 
@@ -640,6 +641,9 @@ function registerIpc(): void {
   handle('app:info', () => ({ version: app.getVersion(), electron: process.versions.electron, platform: process.platform }))
   // net.fetch goes through Chromium's network stack, so system proxy settings apply
   handle('updates:check', () => checkForUpdate(app.getVersion(), (url, init) => net.fetch(url, init), { dev: !app.isPackaged }))
+  handle('updates:canInstall', () => app.isPackaged && runningAppImage() !== null)
+  handle('updates:install', (version: string) => installUpdate(str(version)))
+  handle('updates:restart', () => restartIntoUpdate())
   handle('shell:openExternal', async (url: string) => {
     if (/^(https?:\/\/|mailto:)/i.test(str(url))) await shell.openExternal(url)
   })
@@ -737,7 +741,7 @@ function needsQuitConfirmation(): boolean {
 }
 
 /** "Quit SSHbar?" when connections are open; remembers a yes, and "Don't ask again". */
-async function confirmQuit(): Promise<boolean> {
+async function confirmQuit(verb: 'Quit' | 'Restart' = 'Quit'): Promise<boolean> {
   if (askingToQuit) return false
   askingToQuit = true
   try {
@@ -745,11 +749,11 @@ async function confirmQuit(): Promise<boolean> {
     win?.show()
     const opts: Electron.MessageBoxOptions = {
       type: 'question',
-      buttons: ['Quit', 'Cancel'],
+      buttons: [verb, 'Cancel'],
       defaultId: 1,
       cancelId: 1,
-      message: open === 1 ? 'Quit SSHbar? A connection is still open.' : `Quit SSHbar? ${open} connections are still open.`,
-      detail: 'Quitting ends them, and anything still running in their terminals stops.',
+      message: open === 1 ? `${verb} SSHbar? A connection is still open.` : `${verb} SSHbar? ${open} connections are still open.`,
+      detail: `${verb === 'Quit' ? 'Quitting' : 'Restarting'} ends them, and anything still running in their terminals stops.`,
       checkboxLabel: "Don't ask again"
     }
     const r = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
@@ -760,6 +764,48 @@ async function confirmQuit(): Promise<boolean> {
   } finally {
     askingToQuit = false
   }
+}
+
+// ---------------------------------------------------------------------------
+// Linux AppImage: install a new version over this one (see appImageUpdate.ts)
+
+let updateInstall: Promise<string> | null = null
+/** the new AppImage, once installed: "Restart now" starts it */
+let installedAppImage: string | null = null
+
+function installUpdate(version: string): Promise<void> {
+  const current = runningAppImage()
+  if (!app.isPackaged || !current) return Promise.reject(new Error('Only the AppImage can update itself'))
+  updateInstall ??= (async () => {
+    let last = 0
+    try {
+      return (installedAppImage = await installAppImageUpdate({
+        current,
+        currentVersion: app.getVersion(),
+        version,
+        fetch: (url, init) => net.fetch(url, init),
+        launchersDir: join(process.env.XDG_DATA_HOME || join(homedir(), '.local/share'), 'applications'),
+        onProgress: (received, total) => {
+          // a few updates a second are plenty for a progress bar
+          const now = Date.now()
+          if (now - last < 250 && received !== total) return
+          last = now
+          send('updates:progress', { received, total })
+        }
+      }))
+    } finally {
+      updateInstall = null
+    }
+  })()
+  return updateInstall.then(() => undefined)
+}
+
+async function restartIntoUpdate(): Promise<void> {
+  if (!installedAppImage) return
+  if (needsQuitConfirmation() && !(await confirmQuit('Restart'))) return
+  quitConfirmed = true
+  app.relaunch({ execPath: installedAppImage, args: process.argv.slice(1) })
+  app.quit()
 }
 
 app.on('second-instance', () => {

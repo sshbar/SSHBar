@@ -49,6 +49,10 @@ interface State {
   palette: string | null
   /** newer release found by the startup check, until dismissed */
   updateNotice: UpdateInfo | null
+  /** the AppImage can install `updateNotice` itself */
+  canInstallUpdate: boolean
+  /** progress of "Update now" */
+  updateInstall: UpdateInstall | null
   /** a connected tab waiting for "are you sure?" before it closes or disconnects */
   closing: { sessionId: string; action: 'close' | 'disconnect' } | null
 
@@ -74,7 +78,13 @@ interface State {
   resolvePrompt(id: string): void
   /** hide the update notice; `skip` also stops it from coming back for this version */
   dismissUpdate(skip: boolean): void
+  /** show the update notice for a newer release */
+  offerUpdate(info: UpdateInfo): Promise<void>
+  /** download and install the release in `updateNotice` (AppImage only) */
+  installUpdate(): Promise<void>
 }
+
+export type UpdateInstall = { version: string } & ({ phase: 'downloading'; percent: number | null } | { phase: 'ready' } | { phase: 'failed'; message: string })
 
 const HISTORY = 60
 
@@ -112,6 +122,8 @@ export const useStore = create<State>((set, get) => ({
   palette: null,
   closing: null,
   updateNotice: null,
+  canInstallUpdate: false,
+  updateInstall: null,
 
   openPalette(sessionId) {
     set({ palette: sessionId })
@@ -132,7 +144,7 @@ export const useStore = create<State>((set, get) => ({
       if (!get().settings?.checkForUpdates) return
       // offline, firewalled or rate-limited: say nothing, the next start tries again
       const info = await api.updates.check().catch(() => null)
-      if (info?.available && info.latest !== get().settings?.skippedUpdate) set({ updateNotice: info })
+      if (info?.available && info.latest !== get().settings?.skippedUpdate) await get().offerUpdate(info)
     }
 
     function subscribe(): void {
@@ -348,5 +360,32 @@ export const useStore = create<State>((set, get) => ({
     const notice = get().updateNotice
     set({ updateNotice: null })
     if (skip && notice) void get().updateSettings({ skippedUpdate: notice.latest })
+  },
+
+  async offerUpdate(info) {
+    const canInstallUpdate = await api.updates.canInstall().catch(() => false)
+    // a download already running (or done) for this version keeps its progress
+    const cur = get().updateInstall
+    const keep = cur?.version === info.latest && cur.phase !== 'failed'
+    set({ updateNotice: info, canInstallUpdate, updateInstall: keep ? cur : null })
+  },
+
+  async installUpdate() {
+    const notice = get().updateNotice
+    const phase = get().updateInstall?.phase
+    if (!notice || phase === 'downloading' || phase === 'ready') return
+    const version = notice.latest
+    set({ updateInstall: { version, phase: 'downloading', percent: null } })
+    const off = api.updates.onProgress(({ received, total }) => {
+      if (get().updateInstall?.phase === 'downloading') set({ updateInstall: { version, phase: 'downloading', percent: total ? Math.floor((received * 100) / total) : null } })
+    })
+    try {
+      await api.updates.install(version)
+      set({ updateInstall: { version, phase: 'ready' } })
+    } catch (e) {
+      set({ updateInstall: { version, phase: 'failed', message: errorText(e) } })
+    } finally {
+      off()
+    }
   }
 }))

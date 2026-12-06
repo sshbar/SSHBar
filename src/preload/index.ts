@@ -128,7 +128,11 @@ const api: SSHbarApi = {
   },
 
   updates: {
-    check: () => invoke('updates:check')
+    check: () => invoke('updates:check'),
+    canInstall: () => invoke('updates:canInstall'),
+    install: (version) => invoke('updates:install', version),
+    onProgress: (cb) => on('updates:progress', cb),
+    restart: () => invoke('updates:restart')
   },
 
   pathForFile: (file) => webUtils.getPathForFile(file),

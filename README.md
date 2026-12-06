@@ -12,7 +12,7 @@ A cross-platform SSH client for Linux, Windows, macOS (beta) and Android: termin
 
 | Platform | File |
 |---|---|
-| Linux | `SSHbar-<version>-x86_64.AppImage` (make it executable and run), or `sshbar_<version>_amd64.deb` |
+| Linux | `SSHbar-<version>-x86_64.AppImage` (make it executable and run; it can update itself, see below), or `sshbar_<version>_amd64.deb` |
 | Windows | `SSHbar-Setup-<version>-x64.exe` (installer) or `SSHbar-<version>-portable-x64.exe` (no install) |
 | macOS 12+ (beta) | `SSHbar-<version>-mac-arm64.dmg` for Apple Silicon (M1 and later), `SSHbar-<version>-mac-x64.dmg` for Intel. Unsigned: see [macOS beta](#macos-beta) for how to open it |
 | Android 8+ | `SSHbar-<version>-android.apk`: open it on the phone and allow installing from your browser/files app |
@@ -27,7 +27,7 @@ The Mac app is a beta: it's built and started automatically on a Mac in GitHub A
 
 **Why it isn't signed.** macOS trusts an app without asking only if it is signed with an Apple *Developer ID* certificate and *notarized*, meaning uploaded to Apple, which scans it and vouches for it. Both require the Apple Developer Program, which costs US$99 a year, and unlike for Windows there is no free signing service for open-source projects. Until SSHbar has that, the Mac app carries only an *ad-hoc* signature: it proves the app wasn't altered after it was built, but not who built it, so macOS asks you to confirm once. The code is the same open source as on the other platforms, built by GitHub Actions from this repository, and every release lists SHA-256 checksums of its files. It also means SSHbar can't be in the official Homebrew catalogue yet, because Homebrew only accepts apps macOS opens without a warning.
 
-At startup SSHbar asks GitHub for the latest release and shows a notice with a download link when there is a newer one. It never downloads or installs anything by itself. Turn the check off, or run it by hand, under *Settings → About*.
+At startup SSHbar asks GitHub for the latest release and shows a notice with a download link when there is a newer one. The Linux AppImage offers **Update now** instead: it downloads the new AppImage next to the old one, checks it against the release's `SHA256SUMS.txt`, puts it in place of the old file (menu entries that started the old file are pointed at the new one) and asks to restart. Nothing is downloaded or installed until you click. Turn the check off, or run it by hand, under *Settings → About*.
 
 ## Features
 
