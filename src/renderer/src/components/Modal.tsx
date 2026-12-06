@@ -98,6 +98,7 @@ export function ConfirmDialog({
   message,
   confirmLabel,
   danger,
+  focusCancel,
   onConfirm,
   onClose
 }: {
@@ -105,6 +106,8 @@ export function ConfirmDialog({
   message: ReactNode
   confirmLabel: string
   danger?: boolean
+  /** start on Cancel, so Enter pressed by mistake doesn't confirm */
+  focusCancel?: boolean
   onConfirm: () => void
   onClose: () => void
 }) {
@@ -115,10 +118,10 @@ export function ConfirmDialog({
       width={440}
       footer={
         <>
-          <button className="btn" onClick={onClose}>
+          <button className="btn" onClick={onClose} autoFocus={focusCancel}>
             Cancel
           </button>
-          <button className={`btn ${danger ? 'danger' : 'primary'}`} onClick={onConfirm} autoFocus>
+          <button className={`btn ${danger ? 'danger' : 'primary'}`} onClick={onConfirm} autoFocus={!focusCancel}>
             {confirmLabel}
           </button>
         </>

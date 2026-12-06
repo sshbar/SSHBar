@@ -37,6 +37,8 @@ export interface Host {
   forwards: PortForward[]
   /** Let the server use this computer's SSH agent (ForwardAgent). Desktop only. */
   forwardAgent: boolean
+  /** starred: listed first, under Favourites */
+  favorite: boolean
   tags: string[]
   notes: string
   createdAt: number
@@ -72,6 +74,9 @@ export interface ForwardState {
 
 export type SecretKind = 'password' | 'key' | 'passphrase'
 
+/** An entry of a right-click menu shown by the operating system. */
+export type ContextMenuItem = { id: string; label: string; accelerator?: string; enabled?: boolean } | { type: 'separator' }
+
 /** A saved command that can be pasted or run in a terminal. */
 export interface Snippet {
   id: string
@@ -90,11 +95,15 @@ export interface Settings {
   terminalFontFamily: string
   terminalScrollback: number
   terminalCursorStyle: 'block' | 'bar' | 'underline'
+  /** right-click in the terminal: show a menu, or copy the selection / paste (PuTTY-style). Desktop only. */
+  terminalRightClick: 'menu' | 'copyPaste'
   statsIntervalSec: number
   /** offer matching snippets while typing a command in the terminal */
   snippetSuggestions: boolean
   /** reconnect by itself when an open connection drops (network change, sleep, server restart) */
   autoReconnect: boolean
+  /** ask before closing a connected tab, disconnecting it, or quitting with connections open */
+  confirmClose: boolean
   /** editor for remote files, e.g. `code` (empty: the system's choice for the file type) */
   editorCommand: string
   /** look for a newer release on GitHub when the app starts */

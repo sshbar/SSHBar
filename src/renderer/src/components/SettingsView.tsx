@@ -274,6 +274,11 @@ export function SettingsView() {
           <input type="checkbox" checked={s.snippetSuggestions} onChange={(e) => void update({ snippetSuggestions: e.target.checked })} />
           Suggest matching snippets while typing a command
         </label>
+        <p className="muted small">
+          {api.platform === 'android'
+            ? 'After 3 letters, tap a suggestion to fill it in. It never runs by itself: press Enter to run it.'
+            : 'After 3 letters, pick one with ↑ ↓ and Enter (or click) to fill it in. It never runs by itself: press Enter again to run it.'}
+        </p>
         <label className="check">
           <input type="checkbox" checked={s.autoReconnect} onChange={(e) => void update({ autoReconnect: e.target.checked })} />
           Reconnect by itself when a connection drops
@@ -282,15 +287,31 @@ export function SettingsView() {
           After a network change, sleep or a server restart, SSHbar keeps trying for about 10 minutes, in the same tab. It stops if you
           disconnect, the shell exits, or the server asks for a password and you cancel.
         </p>
+        <label className="check">
+          <input type="checkbox" checked={s.confirmClose} onChange={(e) => void update({ confirmClose: e.target.checked })} />
+          Ask before closing or disconnecting a connected tab
+        </label>
         <p className="muted small">
           {api.platform === 'android'
-            ? 'After 3 letters, tap a suggestion to fill it in. It never runs by itself: press Enter to run it.'
-            : 'After 3 letters, pick one with ↑ ↓ and Enter (or click) to fill it in. It never runs by itself: press Enter again to run it.'}
+            ? 'So a stray tap doesn’t end a session that is still running something.'
+            : 'So a stray click doesn’t end a session that is still running something. Closing SSHbar with connections open asks too.'}
         </p>
+        {api.platform !== 'android' && (
+          <label className="field">
+            <span>Right-click in the terminal</span>
+            <select
+              value={s.terminalRightClick}
+              onChange={(e) => void update({ terminalRightClick: e.target.value as Settings['terminalRightClick'] })}
+            >
+              <option value="menu">Shows a menu (copy, paste, find…)</option>
+              <option value="copyPaste">Copies the selection, or pastes if nothing is selected</option>
+            </select>
+          </label>
+        )}
         <p className="muted small">
           {api.platform === 'android'
             ? 'Use the key row under the terminal for Ctrl, Alt, Esc, Tab, arrows and Paste.'
-            : `Copy / paste: ${api.platform === 'darwin' ? '⌘C / ⌘V' : 'Ctrl+Shift+C / Ctrl+Shift+V'}, or right-click (copies a selection, otherwise pastes).`}
+            : `Copy / paste: ${api.platform === 'darwin' ? '⌘C / ⌘V' : 'Ctrl+Shift+C / Ctrl+Shift+V'}.`}{' '}
           Ctrl/⌘-click opens links.
         </p>
       </Section>

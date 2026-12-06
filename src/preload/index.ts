@@ -123,6 +123,9 @@ const api: SSHbarApi = {
     read: () => invoke('clipboard:read'),
     write: (text) => invoke('clipboard:write', text)
   },
+  ui: {
+    contextMenu: (items) => invoke('ui:contextMenu', items)
+  },
 
   updates: {
     check: () => invoke('updates:check')

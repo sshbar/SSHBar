@@ -273,6 +273,8 @@ export async function createMobileApi(): Promise<SSHbarApi> {
       read: async () => (await Native.clipboardRead()).text,
       write: (text) => Native.clipboardWrite({ text })
     },
+    // a long press keeps its own behaviour on phones (see TerminalPane)
+    ui: { contextMenu: async () => null },
 
     updates: {
       check: async () => checkForUpdate((await Native.appInfo()).version, (url, init) => fetch(url, init))

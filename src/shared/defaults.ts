@@ -20,6 +20,7 @@ export function emptyHost(): HostInput {
     jumpHostId: '',
     forwards: [],
     forwardAgent: false,
+    favorite: false,
     tags: [],
     notes: ''
   }
@@ -33,9 +34,11 @@ export const DEFAULT_SETTINGS: Settings = {
     '"JetBrains Mono", "Fira Code", "Cascadia Code", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
   terminalScrollback: 10000,
   terminalCursorStyle: 'block',
+  terminalRightClick: 'menu',
   statsIntervalSec: 3,
   snippetSuggestions: true,
   autoReconnect: true,
+  confirmClose: true,
   editorCommand: '',
   checkForUpdates: true,
   skippedUpdate: '',

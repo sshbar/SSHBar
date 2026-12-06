@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactElement } from 'react'
-import { ArrowRightLeft, Copy, Import, KeyRound, Lock, Pencil, Plus, Route, Search, Server, Trash, Upload, Plug } from 'lucide-react'
+import { ArrowRightLeft, Copy, Import, KeyRound, Lock, Pencil, Plus, Route, Search, Server, Star, Trash, Upload, Plug } from 'lucide-react'
 import type { Host } from '../../../shared/types'
 import { emptyHost } from '../../../shared/defaults'
 import { api } from '../api'
@@ -44,13 +44,21 @@ export function HostsView() {
     )
     const map = new Map<string, Host[]>()
     for (const h of filtered) {
+      if (h.favorite) continue // listed once, under Favourites
       const g = h.group || ''
       map.set(g, [...(map.get(g) ?? []), h])
     }
-    return [...map.entries()]
+    const byLabel = (x: Host, y: Host): number => x.label.localeCompare(y.label)
+    const favourites = filtered.filter((h) => h.favorite).sort(byLabel)
+    const rest = [...map.entries()]
       .sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)))
-      .map(([g, list]) => [g, list.sort((x, y) => x.label.localeCompare(y.label))] as const)
+      .map(([g, list]) => ({ key: `g:${g}`, title: g || 'Ungrouped', list: list.sort(byLabel), favourites: false }))
+    return favourites.length ? [{ key: 'favourites', title: 'Favourites', list: favourites, favourites: true }, ...rest] : rest
   }, [hosts, q])
+
+  const toggleFavourite = (h: Host): void => {
+    api.hosts.save({ ...h, favorite: !h.favorite }).catch((e) => toast('error', errorText(e)))
+  }
 
   const importSsh = async (): Promise<void> => {
     try {
@@ -129,10 +137,11 @@ export function HostsView() {
         </div>
       ) : (
         <div className="host-groups">
-          {groups.map(([group, list]) => (
-            <section key={group || '_'}>
+          {groups.map(({ key, title, list, favourites }) => (
+            <section key={key}>
               <h3 className="group-title">
-                {group || 'Ungrouped'} <span className="muted">{list.length}</span>
+                {favourites && <Star size={12} className="fav-star" />}
+                {title} <span className="muted">{list.length}</span>
               </h3>
               <div className="host-grid">
                 {list.map((h) => {
@@ -150,7 +159,11 @@ export function HostsView() {
                         {h.label.slice(0, 2).toUpperCase()}
                       </div>
                       <div className="host-info">
-                        <div className="host-label">{h.label}</div>
+                        <div className="host-label">
+                          {h.label}
+                          {h.favorite && <Star size={12} className="fav-star" aria-label="Favourite" />}
+                          {favourites && h.group && <span className="host-group-note">{h.group}</span>}
+                        </div>
                         <div className="host-sub">
                           {h.username ? `${h.username}@` : ''}
                           {h.hostname}
@@ -186,6 +199,14 @@ export function HostsView() {
                           Connect
                         </button>
                         <div className="row">
+                          <button
+                            className={`icon-btn ${h.favorite ? 'fav-on' : ''}`}
+                            title={h.favorite ? 'Remove from favourites' : 'Add to favourites (listed first)'}
+                            aria-pressed={h.favorite}
+                            onClick={() => toggleFavourite(h)}
+                          >
+                            <Star size={14} />
+                          </button>
                           <button className="icon-btn" title="Edit" onClick={() => openEditor(h)}>
                             <Pencil size={14} />
                           </button>

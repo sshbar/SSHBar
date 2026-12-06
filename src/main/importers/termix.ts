@@ -108,6 +108,7 @@ export function convertTermix(data: TermixExport, opts: TermixConvertOptions = {
       jumpHostId: '',
       forwards: [],
       forwardAgent: false,
+      favorite: false,
       tags: Array.isArray(t.tags) ? t.tags.filter((x): x is string => typeof x === 'string') : [],
       notes: notes.join('\n')
     })

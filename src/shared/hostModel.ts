@@ -83,6 +83,7 @@ export function sanitizeHost(input: Partial<HostInput> & Partial<Host>, now = Da
     jumpHostId: jumpHostId === id ? '' : jumpHostId,
     forwards: sanitizeForwards(input.forwards),
     forwardAgent: input.forwardAgent === true,
+    favorite: input.favorite === true,
     tags: Array.isArray(input.tags) ? input.tags.filter((t) => typeof t === 'string').map((t) => t.slice(0, 64)).slice(0, 32) : [],
     notes: str(input.notes, 10_000),
     createdAt: typeof input.createdAt === 'number' ? input.createdAt : now,

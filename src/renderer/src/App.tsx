@@ -11,6 +11,7 @@ import { Toasts } from './components/Toasts'
 import { StatusDot } from './components/StatusDot'
 import { SnippetsView } from './components/SnippetsView'
 import { SnippetPalette } from './components/SnippetPalette'
+import { CloseConfirm } from './components/CloseConfirm'
 
 export function App() {
   const ready = useStore((s) => s.ready)
@@ -18,7 +19,7 @@ export function App() {
   const tabs = useStore((s) => s.tabs)
   const sessions = useStore((s) => s.sessions)
   const setActive = useStore((s) => s.setActive)
-  const closeTab = useStore((s) => s.closeTab)
+  const requestClose = useStore((s) => s.requestClose)
   const editor = useStore((s) => s.editor)
 
   useEffect(() => {
@@ -29,10 +30,10 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const mod = e.ctrlKey || e.metaKey
-      const { active, tabs, closeTab, setActive } = useStore.getState()
+      const { active, tabs, requestClose, setActive } = useStore.getState()
       if (mod && e.shiftKey && e.key.toLowerCase() === 'w' && tabs.includes(active)) {
         e.preventDefault()
-        closeTab(active)
+        requestClose(active, 'close')
       } else if (e.ctrlKey && e.key === 'Tab' && tabs.length) {
         e.preventDefault()
         const order = ['hosts', ...tabs]
@@ -89,7 +90,7 @@ export function App() {
                 key={id}
                 className={`tab ${active === id ? 'on' : ''}`}
                 onClick={() => setActive(id)}
-                onAuxClick={(e) => e.button === 1 && closeTab(id)}
+                onAuxClick={(e) => e.button === 1 && requestClose(id, 'close')}
                 title={`${s.subtitle}${s.message ? ' — ' + s.message : ''}`}
               >
                 <StatusDot status={s.status} />
@@ -98,7 +99,7 @@ export function App() {
                   className="tab-close"
                   onClick={(e) => {
                     e.stopPropagation()
-                    closeTab(id)
+                    requestClose(id, 'close')
                   }}
                   title="Close (Ctrl+Shift+W)"
                 >
@@ -123,6 +124,7 @@ export function App() {
 
       {editor && <HostEditor initial={editor} />}
       <PromptDialog />
+      <CloseConfirm />
       <SnippetPalette />
       <Toasts />
     </div>

@@ -20,9 +20,11 @@ export function sanitizeSettings(raw: Partial<Settings>): Settings {
     terminalCursorStyle: ['block', 'bar', 'underline'].includes(raw.terminalCursorStyle as string)
       ? (raw.terminalCursorStyle as Settings['terminalCursorStyle'])
       : d.terminalCursorStyle,
+    terminalRightClick: raw.terminalRightClick === 'copyPaste' ? 'copyPaste' : 'menu',
     statsIntervalSec: clampInt(raw.statsIntervalSec, 1, 60, d.statsIntervalSec),
     snippetSuggestions: raw.snippetSuggestions !== false,
     autoReconnect: raw.autoReconnect !== false,
+    confirmClose: raw.confirmClose !== false,
     editorCommand: typeof raw.editorCommand === 'string' ? raw.editorCommand.trim().slice(0, 1000) : '',
     checkForUpdates: raw.checkForUpdates !== false,
     skippedUpdate: typeof raw.skippedUpdate === 'string' ? raw.skippedUpdate.slice(0, 64) : '',

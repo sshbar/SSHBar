@@ -212,6 +212,29 @@ p {
 .icon-btn.danger:hover:not(:disabled) {
   color: var(--danger);
 }
+/* favourites: a filled amber star */
+.fav-star,
+.icon-btn.fav-on {
+  color: #f5b301;
+}
+.fav-star,
+.icon-btn.fav-on svg {
+  fill: currentColor;
+}
+.group-title .fav-star {
+  vertical-align: -1px;
+  margin-right: 5px;
+}
+.host-label .fav-star {
+  margin-left: 6px;
+  vertical-align: -1px;
+}
+.host-group-note {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-3, var(--text-2));
+}
 .icon-btn:disabled {
   opacity: 0.35;
   cursor: default;

@@ -201,16 +201,45 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
       return true
     })
 
-    // Right-click: copy if there is a selection, otherwise paste (like most terminals on Windows/Linux)
+    // Right-click: a menu (default), or PuTTY-style copy-the-selection-else-paste if chosen in Settings.
+    // Phones keep the quick copy/paste on a long press.
     const onContext = (e: MouseEvent): void => {
       e.preventDefault()
       const sel = term.getSelection()
-      if (sel) {
-        void api.clipboard.write(sel)
-        term.clearSelection()
-      } else {
-        void api.clipboard.read().then((t) => t && term.paste(t))
+      if (isMobile || useStore.getState().settings?.terminalRightClick === 'copyPaste') {
+        if (sel) {
+          void api.clipboard.write(sel)
+          term.clearSelection()
+        } else {
+          void api.clipboard.read().then((t) => t && term.paste(t))
+        }
+        return
       }
+      void showTerminalMenu(sel)
+    }
+    const mod = isMac ? 'Cmd' : 'Ctrl+Shift'
+    const showTerminalMenu = async (sel: string): Promise<void> => {
+      const clip = await api.clipboard.read().catch(() => '')
+      const choice = await api.ui.contextMenu([
+        { id: 'copy', label: 'Copy', accelerator: `${mod}+C`, enabled: !!sel },
+        { id: 'paste', label: 'Paste', accelerator: `${mod}+V`, enabled: !!clip },
+        { id: 'selectAll', label: 'Select all' },
+        { type: 'separator' },
+        { id: 'find', label: 'Find…', accelerator: isMac ? 'Cmd+F' : 'Ctrl+Shift+F' },
+        { id: 'snippets', label: 'Snippets…', accelerator: `${isMac ? 'Cmd' : 'Ctrl'}+Shift+S` },
+        { type: 'separator' },
+        { id: 'clear', label: 'Clear scrollback' }
+      ])
+      if (choice === 'copy') void api.clipboard.write(sel)
+      else if (choice === 'paste') term.paste(clip)
+      else if (choice === 'selectAll') term.selectAll()
+      else if (choice === 'clear') term.clear()
+      else if (choice === 'find') {
+        setSearch((s) => ({ ...s, open: true }))
+        requestAnimationFrame(() => searchInput.current?.select())
+        return
+      } else if (choice === 'snippets') return useStore.getState().openPalette(sessionId)
+      term.focus()
     }
     el.addEventListener('contextmenu', onContext)
 

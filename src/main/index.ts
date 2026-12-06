@@ -318,6 +318,27 @@ function strArray(v: unknown): string[] {
   return v
 }
 
+/** The system's own right-click menu; resolves with the chosen item's id, or null when dismissed. */
+function showContextMenu(items: unknown): Promise<string | null> {
+  return new Promise((resolve) => {
+    if (!win || !Array.isArray(items)) return resolve(null)
+    const template = items.slice(0, 30).map((raw): Electron.MenuItemConstructorOptions => {
+      const it = (raw ?? {}) as Record<string, unknown>
+      if (it.type === 'separator') return { type: 'separator' }
+      const id = str(it.id)
+      return {
+        label: str(it.label).slice(0, 100),
+        enabled: it.enabled !== false,
+        // shown as a hint only: the terminal handles these keys itself
+        ...(typeof it.accelerator === 'string' ? { accelerator: it.accelerator, registerAccelerator: false } : {}),
+        click: () => resolve(id)
+      }
+    })
+    // On macOS the menu reports closing before the click arrives: give the click a moment to win.
+    Menu.buildFromTemplate(template).popup({ window: win, callback: () => setTimeout(() => resolve(null), 150) })
+  })
+}
+
 function registerIpc(): void {
   // ----- hosts -----
   handle('hosts:list', () => hosts.list())
@@ -614,6 +635,7 @@ function registerIpc(): void {
   })
   handle('clipboard:read', () => clipboard.readText())
   handle('clipboard:write', (text: string) => clipboard.writeText(str(text)))
+  handle('ui:contextMenu', (items: unknown) => showContextMenu(items))
   handle('app:info', () => ({ version: app.getVersion(), electron: process.versions.electron, platform: process.platform }))
   // net.fetch goes through Chromium's network stack, so system proxy settings apply
   handle('updates:check', () => checkForUpdate(app.getVersion(), (url, init) => net.fetch(url, init), { dev: !app.isPackaged }))
@@ -684,6 +706,12 @@ function createWindow(): void {
     if (process.platform === 'darwin' && !quitting) {
       e.preventDefault()
       win?.hide()
+      return
+    }
+    // Windows/Linux: closing the window quits, which ends every connection: ask first
+    if (process.platform !== 'darwin' && needsQuitConfirmation()) {
+      e.preventDefault()
+      void confirmQuit().then((ok) => ok && win?.close())
     }
   })
   win.on('closed', () => {
@@ -694,6 +722,40 @@ function createWindow(): void {
 }
 
 let quitting = false
+/** the user already agreed to end the open connections (or there were none to ask about) */
+let quitConfirmed = false
+let askingToQuit = false
+
+function needsQuitConfirmation(): boolean {
+  if (quitConfirmed || !settings.get().confirmClose) return false
+  return [...sessions.values()].some((s) => s.status === 'connected')
+}
+
+/** "Quit SSHbar?" when connections are open; remembers a yes, and "Don't ask again". */
+async function confirmQuit(): Promise<boolean> {
+  if (askingToQuit) return false
+  askingToQuit = true
+  try {
+    const open = [...sessions.values()].filter((s) => s.status === 'connected').length
+    win?.show()
+    const opts: Electron.MessageBoxOptions = {
+      type: 'question',
+      buttons: ['Quit', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      message: open === 1 ? 'Quit SSHbar? A connection is still open.' : `Quit SSHbar? ${open} connections are still open.`,
+      detail: 'Quitting ends them, and anything still running in their terminals stops.',
+      checkboxLabel: "Don't ask again"
+    }
+    const r = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+    if (r.response !== 0) return false
+    if (r.checkboxChecked) await settings.update({ confirmClose: false })
+    quitConfirmed = true
+    return true
+  } finally {
+    askingToQuit = false
+  }
+}
 
 app.on('second-instance', () => {
   if (win) {
@@ -717,7 +779,13 @@ app.whenReady().then(() => {
   })
 })
 
-app.on('before-quit', () => {
+app.on('before-quit', (e) => {
+  // Cmd+Q on macOS, File → Exit on Windows/Linux
+  if (needsQuitConfirmation()) {
+    e.preventDefault()
+    void confirmQuit().then((ok) => ok && app.quit())
+    return
+  }
   quitting = true
   fileSync.dispose()
   void remoteEdits.disposeAll()

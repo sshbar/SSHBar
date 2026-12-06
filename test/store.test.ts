@@ -9,15 +9,17 @@ type Listener<T> = (v: T) => void
 const listeners = { ssh: [] as Listener<SessionEvent>[], prompt: [] as Listener<PromptRequest>[] }
 const noop = () => () => undefined
 const sshOpen = vi.fn(async (_hostId: string, _cols: number, _rows: number, reuse?: string) => reuse ?? 'new-id')
+const sshClose = vi.fn(async (_id: string) => undefined)
+const settingsUpdate = vi.fn(async (patch: object) => ({ autoReconnect: true, confirmClose: true, ...patch }))
 
 ;(globalThis as unknown as { window: unknown }).window = {
   sshbar: {
     platform: 'linux',
     hosts: { list: async () => [], onChanged: noop },
-    settings: { get: async () => ({}), onChanged: noop },
+    settings: { get: async () => ({}), update: settingsUpdate, onChanged: noop },
     ssh: {
       open: sshOpen,
-      close: async () => undefined,
+      close: sshClose,
       onEvent: (cb: Listener<SessionEvent>) => {
         listeners.ssh.push(cb)
         return () => undefined
@@ -30,7 +32,7 @@ const sshOpen = vi.fn(async (_hostId: string, _cols: number, _rows: number, reus
       },
       onCancel: noop
     },
-    sftp: { onTransfer: noop, onEdit: noop },
+    sftp: { onTransfer: noop, onEdit: noop, clearTransfers: async () => undefined },
     fileSync: { status: async () => null, onStatus: noop },
     snippets: { list: async () => [], onChanged: noop }
   }
@@ -145,6 +147,62 @@ describe('renderer store', () => {
       } finally {
         vi.useRealTimers()
       }
+    })
+  })
+
+  describe('closing a tab', () => {
+    const setup = async (status: 'connected' | 'closed', confirmClose = true) => {
+      const { useStore } = await import('../src/renderer/src/store')
+      await useStore.getState().init()
+      sshClose.mockClear()
+      settingsUpdate.mockClear()
+      useStore.setState({
+        settings: { confirmClose } as never,
+        sessions: {
+          s1: { id: 's1', hostId: 'h1', label: 'web', subtitle: '', status, cpuHistory: [], netHistory: [], view: 'terminal', filesOpened: false, forwards: [] }
+        },
+        tabs: ['s1'],
+        active: 's1',
+        closing: null
+      })
+      return useStore
+    }
+
+    it('asks before closing a connected tab, and keeps it on Cancel', async () => {
+      const useStore = await setup('connected')
+      useStore.getState().requestClose('s1', 'close')
+      expect(useStore.getState().closing).toEqual({ sessionId: 's1', action: 'close' })
+      expect(useStore.getState().tabs).toEqual(['s1'])
+      useStore.getState().answerClose(false)
+      expect(useStore.getState().closing).toBeNull()
+      expect(useStore.getState().tabs).toEqual(['s1'])
+      expect(sshClose).not.toHaveBeenCalled()
+
+      useStore.getState().requestClose('s1', 'close')
+      useStore.getState().answerClose(true)
+      expect(useStore.getState().tabs).toEqual([])
+      expect(sshClose).toHaveBeenCalledWith('s1')
+    })
+
+    it("disconnect keeps the tab; don't ask again turns the question off", async () => {
+      const useStore = await setup('connected')
+      useStore.getState().requestClose('s1', 'disconnect')
+      useStore.getState().answerClose(true, true)
+      expect(sshClose).toHaveBeenCalledWith('s1')
+      expect(useStore.getState().tabs).toEqual(['s1'])
+      expect(settingsUpdate).toHaveBeenCalledWith({ confirmClose: false })
+    })
+
+    it("doesn't ask when nothing would be lost, or when turned off", async () => {
+      let useStore = await setup('closed')
+      useStore.getState().requestClose('s1', 'close')
+      expect(useStore.getState().closing).toBeNull()
+      expect(useStore.getState().tabs).toEqual([])
+
+      useStore = await setup('connected', false)
+      useStore.getState().requestClose('s1', 'close')
+      expect(useStore.getState().closing).toBeNull()
+      expect(useStore.getState().tabs).toEqual([])
     })
   })
 })

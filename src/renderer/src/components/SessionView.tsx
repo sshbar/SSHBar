@@ -25,11 +25,8 @@ export function SessionView({ id, visible }: { id: string; visible: boolean }) {
   const host = useStore((st) => st.hosts.find((h) => h.id === s?.hostId))
   const retryIn = useCountdown(s?.retry?.at || undefined)
   if (!s) return null
-  // a deliberate disconnect or cancel also ends automatic reconnection
-  const disconnect = (): void => {
-    useStore.getState().stopRetry(id)
-    void api.ssh.close(id)
-  }
+  // a deliberate disconnect or cancel also ends automatic reconnection (asks first when connected)
+  const disconnect = (): void => useStore.getState().requestClose(id, 'disconnect')
 
   const connected = s.status === 'connected'
   const busy = s.status === 'connecting' || s.status === 'authenticating'

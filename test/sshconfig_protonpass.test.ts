@@ -79,6 +79,15 @@ Host *
   })
 })
 
+describe('favourite hosts', () => {
+  it('keep the star when saved or synced, and older hosts start without one', () => {
+    const old = { id: 'x', hostname: 'old.example', port: 22, username: '', auth: undefined } as never
+    expect(sanitizeHost(old).favorite).toBe(false)
+    expect(sanitizeHost({ ...(old as object), favorite: true } as never).favorite).toBe(true)
+    expect(sanitizeHost({ ...(old as object), favorite: 'yes' } as never).favorite).toBe(false)
+  })
+})
+
 describe('Proton Pass item extraction', () => {
   it('reads login passwords', () => {
     const view = { item: { content: { title: 't', content: { Login: { username: 'u', password: 'pw1', urls: [] } }, extra_fields: [] } } }

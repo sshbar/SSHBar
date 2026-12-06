@@ -49,6 +49,8 @@ interface State {
   palette: string | null
   /** newer release found by the startup check, until dismissed */
   updateNotice: UpdateInfo | null
+  /** a connected tab waiting for "are you sure?" before it closes or disconnects */
+  closing: { sessionId: string; action: 'close' | 'disconnect' } | null
 
   init(): Promise<void>
   openPalette(sessionId: string | null): void
@@ -59,6 +61,10 @@ interface State {
   /** stop retrying a dropped connection */
   stopRetry(sessionId: string): void
   closeTab(sessionId: string): void
+  /** close or disconnect, asking first if the tab is connected (Settings → confirmClose) */
+  requestClose(sessionId: string, action: 'close' | 'disconnect'): void
+  /** answer the question from requestClose; `dontAsk` turns the question off */
+  answerClose(confirmed: boolean, dontAsk?: boolean): void
   setView(sessionId: string, view: SessionView): void
   setForwards(sessionId: string, forwards: ForwardState[]): void
   openEditor(host: HostInput | null): void
@@ -104,6 +110,7 @@ export const useStore = create<State>((set, get) => ({
   fileSync: null,
   snippets: [],
   palette: null,
+  closing: null,
   updateNotice: null,
 
   openPalette(sessionId) {
@@ -275,6 +282,28 @@ export const useStore = create<State>((set, get) => ({
     let active = get().active
     if (active === sessionId) active = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? 'hosts'
     set({ tabs: nextTabs, sessions, active, transfers })
+  },
+
+  requestClose(sessionId, action) {
+    const s = get().sessions[sessionId]
+    if (s?.status === 'connected' && get().settings?.confirmClose !== false) {
+      set({ closing: { sessionId, action } })
+      return
+    }
+    set({ closing: { sessionId, action } })
+    get().answerClose(true)
+  },
+
+  answerClose(confirmed, dontAsk) {
+    const c = get().closing
+    set({ closing: null })
+    if (!c || !confirmed) return
+    if (dontAsk) void get().updateSettings({ confirmClose: false })
+    if (c.action === 'close') get().closeTab(c.sessionId)
+    else {
+      get().stopRetry(c.sessionId)
+      void api.ssh.close(c.sessionId)
+    }
   },
 
   setView(sessionId, view) {

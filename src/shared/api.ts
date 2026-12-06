@@ -1,4 +1,5 @@
 import type {
+  ContextMenuItem,
   DirListing,
   EditEvent,
   FileSyncStatus,
@@ -154,6 +155,11 @@ export interface SSHbarApi {
   clipboard: {
     read(): Promise<string>
     write(text: string): Promise<void>
+  }
+
+  ui: {
+    /** Show the system's right-click menu at the mouse; resolves with the chosen item's id, or null. */
+    contextMenu(items: ContextMenuItem[]): Promise<string | null>
   }
 
   updates: {
