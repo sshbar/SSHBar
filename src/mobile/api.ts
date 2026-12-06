@@ -106,7 +106,7 @@ export async function createMobileApi(): Promise<SSHbarApi> {
         const h = hosts.get(id)
         if (!h) throw new Error('Host not found')
         const { id: _i, createdAt: _c, updatedAt: _u, ...rest } = h
-        const copy = await hosts.save({ ...rest, label: `${h.label} (copy)` })
+        const copy = await hosts.save({ ...rest, label: `${h.label} (copy)`, favorite: false })
         for (const k of ['password', 'key', 'passphrase'] as SecretKind[]) {
           const v = await secret(id, k)
           if (v) await Native.secureSet({ key: secretKey(copy.id, k), value: v })

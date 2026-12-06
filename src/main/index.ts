@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
@@ -351,7 +351,8 @@ function registerIpc(): void {
     const h = hosts.get(str(id))
     if (!h) throw new Error('Host not found')
     const { id: _old, createdAt: _c, updatedAt: _u, ...rest } = h
-    const copy = await hosts.save({ ...rest, label: `${h.label} (copy)` })
+    // a copy is a starting point for a new host: not a favourite until starred
+    const copy = await hosts.save({ ...rest, label: `${h.label} (copy)`, favorite: false })
     await secrets.copyHost(h.id, copy.id)
     return copy
   })
@@ -714,6 +715,10 @@ function createWindow(): void {
       void confirmQuit().then((ok) => ok && win?.close())
     }
   })
+  // Windows: logging off or shutting down must not wait for "Quit SSHbar?"
+  win.on('session-end', () => {
+    quitConfirmed = true
+  })
   win.on('closed', () => {
     win = null
   })
@@ -769,6 +774,10 @@ app.whenReady().then(() => {
   if (!isPrimaryInstance) return
   registerIpc()
   buildMenu()
+  // macOS / Linux: the same when the computer shuts down or restarts
+  powerMonitor.on('shutdown', () => {
+    quitConfirmed = true
+  })
   createWindow()
   if (settings.get().sync.enabled) setTimeout(() => void runSync(), 1500)
   void fileSync.init()
