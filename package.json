@@ -3,7 +3,7 @@
   "productName": "SSHbar",
   "version": "0.1.0",
   "description": "Cross-platform SSH client with a file manager, port forwarding, jump hosts, live server stats and Proton Pass integration",
-  "homepage": "https://nicuorlov.com",
+  "homepage": "https://sshbar.dev",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sshbar/SSHBar.git"

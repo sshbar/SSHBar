@@ -64,6 +64,13 @@ portable:
   artifactName: ${productName}-${version}-portable-x64.${ext}
 
 mac:
-  target: [dmg]
+  target:
+    - target: dmg
+      arch: [arm64, x64]
   category: public.app-category.developer-tools
   icon: build/icon.png
+  # No Apple Developer ID yet, so no real signature and no notarization (see README → macOS beta).
+  # "-" is an ad-hoc signature: without any signature Apple Silicon Macs refuse to start the app at all.
+  identity: "-"
+  hardenedRuntime: false
+  notarize: false

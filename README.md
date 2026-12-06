@@ -4,19 +4,28 @@
 
 **SSH + *bar*, Romanian for pub: the place where all your servers meet.**
 
-A cross-platform SSH client for Linux, Windows and Android: terminal, file manager, port forwarding, jump hosts and live server stats. It integrates with Proton Pass and syncs between your devices through an encrypted file, with no server or account.
+A cross-platform SSH client for Linux, Windows, macOS (beta) and Android: terminal, file manager, port forwarding, jump hosts and live server stats. It integrates with Proton Pass and syncs between your devices through an encrypted file, with no server or account.
 
 <p align="center"><a href="docs/media/hero.png"><img src="docs/media/hero.png" alt="SSHbar: a terminal session running htop, with tabs for two servers and live CPU, memory, network and disk stats along the bottom"></a></p>
 
-**[⬇ Download the latest release](../../releases/latest)** · [All versions](../../releases) · [nicuorlov.com](https://nicuorlov.com)
+**[⬇ Download the latest release](../../releases/latest)** · [All versions](../../releases) · [sshbar.dev](https://sshbar.dev)
 
 | Platform | File |
 |---|---|
 | Linux | `SSHbar-<version>-x86_64.AppImage` (make it executable and run), or `sshbar_<version>_amd64.deb` |
 | Windows | `SSHbar-Setup-<version>-x64.exe` (installer) or `SSHbar-<version>-portable-x64.exe` (no install) |
+| macOS 12+ (beta) | `SSHbar-<version>-mac-arm64.dmg` for Apple Silicon (M1 and later), `SSHbar-<version>-mac-x64.dmg` for Intel. Unsigned: see [macOS beta](#macos-beta) for how to open it |
 | Android 8+ | `SSHbar-<version>-android.apk`: open it on the phone and allow installing from your browser/files app |
 
 The Windows builds aren't code-signed yet, so SmartScreen may warn: choose *More info → Run anyway*.
+
+### macOS beta
+
+The Mac app is a beta: it's built and started automatically on a Mac in GitHub Actions for every release, but it hasn't had much use on real Macs yet. Please [report anything odd](../../issues).
+
+**Opening it the first time.** Drag SSHbar to Applications and open it. macOS says it can't verify the app; click **Done**, then open **System Settings → Privacy & Security**, scroll to *"SSHbar" was blocked…* and click **Open Anyway**. You only do this once. (In the Terminal, `xattr -dr com.apple.quarantine /Applications/SSHbar.app` does the same.)
+
+**Why it isn't signed.** macOS trusts an app without asking only if it is signed with an Apple *Developer ID* certificate and *notarized*, meaning uploaded to Apple, which scans it and vouches for it. Both require the Apple Developer Program, which costs US$99 a year, and unlike for Windows there is no free signing service for open-source projects. Until SSHbar has that, the Mac app carries only an *ad-hoc* signature: it proves the app wasn't altered after it was built, but not who built it, so macOS asks you to confirm once. The code is the same open source as on the other platforms, built by GitHub Actions from this repository, and every release lists SHA-256 checksums of its files. It also means SSHbar can't be in the official Homebrew catalogue yet, because Homebrew only accepts apps macOS opens without a warning.
 
 At startup SSHbar asks GitHub for the latest release and shows a notice with a download link when there is a newer one. It never downloads or installs anything by itself. Turn the check off, or run it by hand, under *Settings → About*.
 
@@ -28,11 +37,11 @@ At startup SSHbar asks GitHub for the latest release and shows a notice with a d
 | **Central host list** | Hosts with groups, tags, notes and search. Import from `~/.ssh/config` or JSON. Share them between your computers **without a server**, either through an **encrypted sync file** in any folder you already sync, or through **Proton Pass**. | <a href="docs/media/hosts.png"><img src="docs/media/hosts.png" width="220" alt="Host list with groups and tags"></a> |
 | **Jump hosts** | Reach private servers through a bastion (ProxyJump). Chains like A → B → C work, every hop's host key is verified, and loops are detected. `ProxyJump` entries in `~/.ssh/config` are mapped when importing. | <a href="docs/media/jump-host.gif"><img src="docs/media/jump-host.gif" width="220" alt="Connecting through a jump host"></a> |
 | **Port forwarding** | Local (`-L`), remote (`-R`) and dynamic SOCKS5 (`-D`) forwards, saved per host and optionally started on connect. A Ports tab shows live status and connection counts. Listeners bind to `127.0.0.1` unless you choose otherwise, with a warning. `LocalForward`/`RemoteForward`/`DynamicForward` lines are imported from `~/.ssh/config`. | <a href="docs/media/ports.png"><img src="docs/media/ports.png" width="220" alt="Active port forwards"></a> |
-| **Authentication** | Password, SSH key (file, pasted, or from Proton Pass), SSH agent (system, Proton Pass agent, custom socket), plus keyboard-interactive / 2FA prompts. Encrypted keys are supported. If a key is rejected it falls back to asking for a password, like OpenSSH. | <a href="docs/media/host-editor.png"><img src="docs/media/host-editor.png" width="220" alt="Host editor with a Proton Pass password"></a> |
+| **Authentication** | Password, SSH key (file, pasted, or from Proton Pass), SSH agent (system, Proton Pass agent, custom socket), plus keyboard-interactive / 2FA prompts. Encrypted keys are supported. If a key is rejected it falls back to asking for a password, like OpenSSH. Agent forwarding can be turned on per host (off by default), so `git` on the server can use your keys. | <a href="docs/media/host-editor.png"><img src="docs/media/host-editor.png" width="220" alt="Host editor with a Proton Pass password"></a> |
 | **Proton Pass** | Passwords come from Login items and keys from SSH Key items, fetched on demand via `pass-cli` and kept in memory only. The `pass-cli ssh-agent` daemon can be started from the app. Host sync uses a Proton Pass note. |  |
-| **Terminal** | xterm.js with 256 colours and truecolor, clickable links, copy/paste, multiple tabs and reconnect. Search the scrollback with `Ctrl+Shift+F` (`⌘F` on macOS). | <a href="docs/media/hero.png"><img src="docs/media/hero.png" width="220" alt="Terminal with live stats"></a> |
+| **Terminal** | xterm.js with 256 colours and truecolor, clickable links, copy/paste, multiple tabs and reconnect. When a connection drops (network change, sleep, server restart) it reconnects by itself in the same tab, keeping the scrollback. Search the scrollback with `Ctrl+Shift+F` (`⌘F` on macOS). | <a href="docs/media/hero.png"><img src="docs/media/hero.png" width="220" alt="Terminal with live stats"></a> |
 | **Snippets** | Saved commands, pasted or run in the current session from a palette (`Ctrl+Shift+S`). Multi-line snippets use bracketed paste. Snippets sync along with your hosts. While you type a command, matching snippets are offered after 3 letters (`sudo apt up` → `sudo apt update`, `sudo apt upgrade`): pick one with `↑` `↓` and `Enter`, click it, or tap it on Android. It is only filled in, you run it. Off switch under *Settings → Terminal*. | <a href="docs/media/snippet-palette.png"><img src="docs/media/snippet-palette.png" width="220" alt="Snippet palette"></a> |
-| **File manager** | Dual-pane local ↔ remote SFTP browser. Drag & drop between panes or from the OS, upload/download of files *and folders*, rename, new folder, delete, and a transfer queue with progress, speed and cancel. | <a href="docs/media/files.png"><img src="docs/media/files.png" width="220" alt="Dual-pane file manager"></a> |
+| **File manager** | Dual-pane local ↔ remote SFTP browser. Drag & drop between panes or from the OS, upload/download of files *and folders*, rename, new folder, delete, and a transfer queue with progress, speed and cancel. **Edit** opens a remote file in your own editor (choose one in Settings), and every save is uploaded back, with a warning if the file changed on the server meanwhile. | <a href="docs/media/files.png"><img src="docs/media/files.png" width="220" alt="Dual-pane file manager"></a> |
 | **Live stats (bottom panel)** | CPU % with sparkline, RAM (and swap), network ↓/↑ throughput, disk usage per mount, load average and uptime. Read from `/proc` over the existing connection, so nothing is installed on the server. |  |
 | **Security** | Trust-on-first-use host key verification with a loud warning when a key changes. `~/.ssh/known_hosts` is honoured (read-only). Secrets saved on a device are encrypted with the OS keychain. Sandboxed renderer with a strict CSP. |  |
 
@@ -131,7 +140,7 @@ Set `SSHBAR_DATA_DIR` to use a different directory, for example for a portable i
 | `npm run dist:win:docker` | `SSHbar-Setup-<version>-x64.exe` (installer with Start-menu and desktop shortcuts and an uninstaller) and `SSHbar-<version>-portable-x64.exe` (no install). Built on Linux inside electron-builder's official Docker image, which brings its own Wine. |
 | `npm run dist:win:portable` | Only the portable `.exe`. Needs no Wine or Docker. |
 | `npm run dist:win` | Both Windows files, when run on Windows (or Linux with Wine installed). |
-| `npm run dist:mac` | DMG. Build on macOS; sign and notarize for distribution. |
+| `npm run dist:mac` | `SSHbar-<version>-mac-arm64.dmg` and `-mac-x64.dmg`. Build on macOS. Ad-hoc signed only (no Apple Developer ID yet), so see [macOS beta](#macos-beta). |
 | `npm run dist:all` | Linux and Windows packages in one go. |
 
 The Windows executables aren't code-signed, so SmartScreen shows *"Windows protected your PC"* on first run (*More info → Run anyway*). Set `CSC_LINK`/`CSC_KEY_PASSWORD` (or Azure Trusted Signing) to sign them.
@@ -188,9 +197,9 @@ The renderer runs sandboxed with `contextIsolation` and has no Node access. Save
 
 - `ProxyCommand` isn't supported; imported hosts that use it get a note. The SOCKS proxy supports SOCKS5 CONNECT only (no SOCKS4, no UDP).
 - Live CPU/RAM/network stats need a Linux server. macOS/BSD hosts show disk usage only.
-- Only run-tested on Linux. The Windows installer and portable `.exe` are built and contain the app's icon and version info, but they haven't been run on Windows yet. macOS builds are configured but unverified.
+- The app runs on Windows 11 (checked from a build), but the Windows installer and portable `.exe` haven't been tried by hand yet. The macOS app is a beta: it's built, checked and started on a Mac in CI, but hasn't had much use on real Macs, and it isn't signed by Apple yet ([why](#macos-beta)).
 - Proton Pass sync was tested against a simulated CLI. Its write commands (`item create note`, `item update --field`) come from `pass-cli --help` but haven't been run against a real vault yet.
-- Android doesn't have the file manager, port forwarding or imports yet. Its NAS option needs SMB 2 or newer and a username for SMB 2-only servers. No split panes or broadcast-to-many-sessions.
+- Android doesn't have the file manager (so no remote editing), port forwarding, agent forwarding or imports yet. Its NAS option needs SMB 2 or newer and a username for SMB 2-only servers. No split panes or broadcast-to-many-sessions.
 
 ## Releases
 
@@ -200,7 +209,7 @@ Pushing a version tag builds and publishes a release automatically ([`.github/wo
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-GitHub Actions runs the tests, builds Linux (AppImage, .deb), Windows (installer, portable) and Android (signed APK) on native runners, and attaches the files and a `SHA256SUMS.txt` to a new release named after the tag.
+GitHub Actions runs the tests, builds Linux (AppImage, .deb), Windows (installer, portable), macOS (DMG for Apple Silicon and Intel, after a smoke test on a Mac) and Android (signed APK) on native runners, and attaches the files and a `SHA256SUMS.txt` to a new release named after the tag.
 
 The APK is signed with the project's release key, supplied as repository secrets (Settings → Secrets and variables → Actions): `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`. Without them the release still publishes, just without the APK. Keep the keystore backed up: updates only install over an app signed with the same key. The version inside the apps comes from the tag. A tag with a suffix such as `v0.2.0-beta.1` is published as a pre-release.
 

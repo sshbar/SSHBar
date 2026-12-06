@@ -2,7 +2,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, safeStorage,
 import { randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type {
   Host,
   HostInput,
@@ -22,7 +22,7 @@ import { ProtonPass, defaultAgentSocket } from './protonpass'
 import { SshSession, expandHome, type PromptInput } from './ssh/session'
 import { remoteList, remoteMkdir, remoteRealpath, remoteRemove, remoteRename } from './ssh/sftp'
 import { TransferManager } from './transfers'
-import { localList, localMkdir, localRename, localRoots } from './localfs'
+import { isRunnable, localList, localMkdir, localRename, localRoots } from './localfs'
 import { hostsFromSshConfig, parseSshConfig } from './sshconfig'
 import { syncHosts } from './sync'
 import { FileSync } from './fileSync'
@@ -30,12 +30,20 @@ import { passRef, type PassSecret } from '../shared/vaultSync'
 import { SnippetStore } from './store/snippets'
 import { checkForUpdate } from '../shared/updateCheck'
 import { convertTermix, isTermixExport } from './importers/termix'
+import { RemoteEdits, editorLauncher } from './remoteEdit'
 
 // ---------------------------------------------------------------------------
 // Bootstrapping
 // ---------------------------------------------------------------------------
 
 if (process.env.SSHBAR_DATA_DIR) app.setPath('userData', process.env.SSHBAR_DATA_DIR)
+// Opened from Finder or the Dock, a Mac app gets only /usr/bin:/bin:/usr/sbin:/sbin, so editors like
+// `code` or `subl` (Settings → Editing remote files) wouldn't be found. Add the usual install places.
+if (process.platform === 'darwin') {
+  const dirs = (process.env.PATH ?? '').split(':').filter(Boolean)
+  for (const d of ['/opt/homebrew/bin', '/usr/local/bin']) if (!dirs.includes(d)) dirs.push(d)
+  process.env.PATH = dirs.join(':')
+}
 
 const isPrimaryInstance = app.requestSingleInstanceLock()
 if (!isPrimaryInstance) app.quit()
@@ -132,12 +140,42 @@ const transfers = new TransferManager(
   (t: TransferInfo) => send('transfer:update', t)
 )
 
+// Remote files open in a local editor. Copies live in the app's own data folder (private to this user).
+const remoteEdits = new RemoteEdits({
+  tempRoot: join(dataDir, 'editing'),
+  sftp: (id) => session(id).sftp(),
+  openInEditor: (path) =>
+    editorLauncher({
+      command: settings.get().editorCommand,
+      platform: process.platform,
+      runnable: isRunnable,
+      openPath: (p) => shell.openPath(p)
+    })(path),
+  confirmOverwrite: async (name) => {
+    const opts: Electron.MessageBoxOptions = {
+      type: 'warning',
+      title: 'File changed on the server',
+      message: `${name} changed on the server after you opened it.`,
+      detail: 'Saving now replaces those changes with your version.',
+      buttons: ['Replace with my version', "Don't save"],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true
+    }
+    const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+    return response === 0
+  },
+  emit: (ev) => send('edit:event', ev)
+})
+
 function emitSession(ev: SessionEvent): void {
   send('ssh:event', ev)
   if (ev.type === 'closed') {
     sessions.delete(ev.sessionId)
     transfers.cancelSession(ev.sessionId)
     cancelPrompts(ev.sessionId)
+    // keep open edits across a dropped connection (it reconnects in place); otherwise stop watching
+    if (!ev.lost && ev.reason !== 'Reconnecting') void remoteEdits.closeSession(ev.sessionId)
   }
 }
 
@@ -452,10 +490,13 @@ function registerIpc(): void {
   handle('fileSync:setSharePassSecrets', (v: boolean) => fileSync.setSharePassSecrets(Boolean(v)))
 
   // ----- SSH -----
-  handle('ssh:open', (hostId: string, cols: number, rows: number) => {
+  handle('ssh:open', (hostId: string, cols: number, rows: number, reuseSessionId?: string) => {
     const host = hosts.get(str(hostId))
     if (!host) throw new Error('Host not found')
-    const id = randomUUID()
+    // Reconnecting keeps the session id, so the renderer's tab, terminal and file panes carry on.
+    const reuse = typeof reuseSessionId === 'string' && /^[0-9a-f-]{36}$/i.test(reuseSessionId) ? reuseSessionId : undefined
+    if (reuse) sessions.get(reuse)?.close('Reconnecting')
+    const id = reuse ?? randomUUID()
     const s = new SshSession(id, host, {
       settings: () => settings.get(),
       secrets,
@@ -526,6 +567,7 @@ function registerIpc(): void {
   })
   handle('sftp:cancelTransfer', (tid: string) => transfers.cancel(str(tid)))
   handle('sftp:clearTransfers', (id: string) => transfers.clear(str(id)))
+  handle('sftp:edit', (id: string, path: string) => remoteEdits.open(str(id), str(path)))
 
   // ----- local files -----
   handle('local:roots', () => localRoots(app.getPath('downloads')))
@@ -536,7 +578,24 @@ function registerIpc(): void {
     for (const p of strArray(paths)) await shell.trashItem(p)
   })
   handle('local:open', async (path: string) => {
-    const err = await shell.openPath(str(path))
+    const file = str(path)
+    // Opening a program runs it. A file just downloaded from a server shouldn't start on a double-click.
+    if (await isRunnable(file)) {
+      const opts: Electron.MessageBoxOptions = {
+        type: 'warning',
+        title: 'Run this file?',
+        message: `${basename(file)} is a program or script. Opening it runs it on this computer.`,
+        detail: 'Only run files you trust, especially ones downloaded from a server.',
+        buttons: ['Show in folder', 'Run', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true
+      }
+      const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+      if (response === 0) return shell.showItemInFolder(file)
+      if (response !== 1) return
+    }
+    const err = await shell.openPath(file)
     if (err) throw new Error(err)
   })
   handle('local:join', (dir: string, name: string) => join(str(dir), str(name)))
@@ -619,6 +678,14 @@ function createWindow(): void {
     const dev = process.env.ELECTRON_RENDERER_URL
     if (!(dev && url.startsWith(dev))) e.preventDefault()
   })
+  // macOS: closing the window keeps the app running, as Mac apps do. Hide it instead of destroying it,
+  // so the SSH sessions and port forwards that keep running stay visible when the app is reopened.
+  win.on('close', (e) => {
+    if (process.platform === 'darwin' && !quitting) {
+      e.preventDefault()
+      win?.hide()
+    }
+  })
   win.on('closed', () => {
     win = null
   })
@@ -626,8 +693,11 @@ function createWindow(): void {
   else void win.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+let quitting = false
+
 app.on('second-instance', () => {
   if (win) {
+    win.show()
     if (win.isMinimized()) win.restore()
     win.focus()
   }
@@ -640,13 +710,17 @@ app.whenReady().then(() => {
   createWindow()
   if (settings.get().sync.enabled) setTimeout(() => void runSync(), 1500)
   void fileSync.init()
+  void remoteEdits.disposeAll() // copies left over from the last run
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (win) win.show()
+    else createWindow()
   })
 })
 
 app.on('before-quit', () => {
+  quitting = true
   fileSync.dispose()
+  void remoteEdits.disposeAll()
   for (const s of sessions.values()) s.close('Application closed')
 })
 

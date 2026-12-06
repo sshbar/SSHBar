@@ -1,6 +1,7 @@
 name: Release
 
-# Push a tag like v0.2.0 to build Linux + Windows packages and publish them as a GitHub release.
+# Push a tag like v0.2.0 to build Linux, Windows and macOS packages and publish them as a GitHub release.
+# (macOS builds are unsigned betas until there's an Apple Developer ID: see README → macOS beta.)
 # "Run workflow" (manual) builds the packages as downloadable artifacts without publishing.
 on:
   push:
@@ -43,6 +44,8 @@ jobs:
             platform: linux
           - os: windows-latest
             platform: win
+          - os: macos-latest
+            platform: mac
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -61,8 +64,30 @@ jobs:
           npm pkg set version="$VERSION"
       - run: npm ci --ignore-scripts
       - run: npx electron-vite build
+      - name: Smoke test against an in-process SSH server (macOS)
+        if: matrix.platform == 'mac'
+        run: |
+          eval "$(ssh-agent -s)" # so agent forwarding has an agent to share
+          npx electron scripts/smoke-quick.cjs "$RUNNER_TEMP/smoke"
       - name: Package (${{ matrix.platform }})
         run: npx electron-builder --${{ matrix.platform }} --publish never
+      - name: Check the Mac app is signed (ad-hoc) and starts
+        if: matrix.platform == 'mac'
+        run: |
+          for app in dist/mac-arm64/SSHbar.app dist/mac/SSHbar.app; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+            lipo -archs "$app/Contents/MacOS/SSHbar"
+          done
+          SSHBAR_DATA_DIR="$RUNNER_TEMP/sb-data" dist/mac-arm64/SSHbar.app/Contents/MacOS/SSHbar & pid=$!
+          sleep 20
+          kill -0 "$pid" || { echo "::error::SSHbar.app quit or crashed on start"; exit 1; }
+          kill "$pid"
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.platform == 'mac'
+        with:
+          name: smoke-screenshots-mac
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/smoke/*.png
       - uses: actions/upload-artifact@v7
         with:
           name: sshbar-${{ matrix.platform }}
@@ -71,6 +96,7 @@ jobs:
             dist/*.AppImage
             dist/*.deb
             dist/*.exe
+            dist/*.dmg
 
   android:
     needs: test
@@ -135,6 +161,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: release
+          pattern: sshbar-*
           merge-multiple: true
       - name: Checksums
         working-directory: release
@@ -144,4 +171,6 @@ jobs:
           name: SSHbar ${{ github.ref_name }}
           files: release/*
           generate_release_notes: true
+          body: |
+            **macOS (beta):** the Mac app isn't signed by Apple yet, so the first time you open it macOS says it can't check it. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only need to do this once. [Why it isn't signed](https://github.com/sshbar/SSHBar#macos-beta)
           prerelease: ${{ contains(github.ref_name, '-') }}

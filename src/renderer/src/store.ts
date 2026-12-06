@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import type { FileSyncStatus, ForwardState, Host, HostInput, HostStats, PromptRequest, SessionStatus, Settings, Snippet, TransferInfo } from '../../shared/types'
 import type { UpdateInfo } from '../../shared/updateCheck'
 import { api } from './api'
-import { disposeTerminal, pushTerminalData } from './terminalBus'
+import { disposeTerminal, pushTerminalData, terminalControls } from './terminalBus'
 import { errorText } from './format'
 
 export type SessionView = 'terminal' | 'files' | 'ports'
@@ -20,6 +20,8 @@ export interface SessionState {
   view: SessionView
   filesOpened: boolean
   forwards: ForwardState[]
+  /** automatic reconnection after a dropped connection: `at` is when the next try starts (0 = trying now) */
+  retry?: { attempt: number; at: number }
 }
 
 export interface Toast {
@@ -52,7 +54,10 @@ interface State {
   openPalette(sessionId: string | null): void
   setActive(id: Page | string): void
   connect(hostId: string): Promise<void>
-  reconnect(sessionId: string): Promise<void>
+  /** `auto`: a scheduled retry after a dropped connection (keeps counting attempts) */
+  reconnect(sessionId: string, auto?: boolean): Promise<void>
+  /** stop retrying a dropped connection */
+  stopRetry(sessionId: string): void
   closeTab(sessionId: string): void
   setView(sessionId: string, view: SessionView): void
   setForwards(sessionId: string, forwards: ForwardState[]): void
@@ -66,6 +71,20 @@ interface State {
 }
 
 const HISTORY = 60
+
+// Automatic reconnection: quick at first, then every 30 s, for about 10 minutes in all.
+const RETRY_DELAYS_S = [1, 2, 4, 8, 15, 30]
+const MAX_RETRIES = 25
+const retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/** Failures that retrying can't fix: the user cancelled, or the server refused the login or key. */
+function needsTheUser(reason: string | undefined): boolean {
+  return /cancel|authenticat|password|passphrase|host key|rejected|not accept|agent found|key file|private key|no longer exists|loop/i.test(reason ?? '')
+}
+
+function terminalNotice(sessionId: string, text: string): void {
+  pushTerminalData(sessionId, new TextEncoder().encode(`\r\n\x1b[2m[SSHbar] ${text}\x1b[0m\r\n`))
+}
 let toastSeq = 1
 let initOnce: Promise<void> | null = null
 /** let startup (and a first connection) finish before talking to GitHub */
@@ -121,7 +140,8 @@ export const useStore = create<State>((set, get) => ({
       const s = get().sessions[ev.sessionId]
       if (!s) return
       if (ev.type === 'status') {
-        set({ sessions: { ...get().sessions, [s.id]: { ...s, status: ev.status, message: ev.message } } })
+        const retry = ev.status === 'connected' ? undefined : s.retry
+        set({ sessions: { ...get().sessions, [s.id]: { ...s, status: ev.status, message: ev.message, retry } } })
       } else if (ev.type === 'stats') {
         const cpuHistory = ev.stats.cpu ? [...s.cpuHistory, ev.stats.cpu.percent].slice(-HISTORY) : s.cpuHistory
         const netHistory = ev.stats.net
@@ -132,7 +152,20 @@ export const useStore = create<State>((set, get) => ({
         set({ sessions: { ...get().sessions, [s.id]: { ...s, forwards: ev.forwards } } })
       } else if (ev.type === 'closed') {
         const status = s.status === 'error' ? 'error' : 'closed'
-        set({ sessions: { ...get().sessions, [s.id]: { ...s, status, message: ev.reason ?? s.message } } })
+        const message = ev.reason ?? s.message
+        // keep trying after a drop, and after each failed try, unless it needs the user (login, cancel)
+        const retrying = get().settings?.autoReconnect && (ev.lost || (s.retry && !needsTheUser(ev.reason)))
+        const attempt = (s.retry?.attempt ?? 0) + 1
+        if (retrying && attempt <= MAX_RETRIES) {
+          const delay = RETRY_DELAYS_S[Math.min(attempt - 1, RETRY_DELAYS_S.length - 1)] * 1000
+          if (ev.lost) terminalNotice(s.id, `Connection lost${ev.reason ? `: ${ev.reason}` : ''}`)
+          clearTimeout(retryTimers.get(s.id))
+          retryTimers.set(s.id, setTimeout(() => void get().reconnect(s.id, true), delay))
+          set({ sessions: { ...get().sessions, [s.id]: { ...s, status, message, retry: { attempt, at: Date.now() + delay } } } })
+        } else {
+          const gaveUp = retrying ? 'Stopped reconnecting after 10 minutes. ' : ''
+          set({ sessions: { ...get().sessions, [s.id]: { ...s, status, message: gaveUp + (message ?? ''), retry: undefined } } })
+        }
       }
     })
 
@@ -142,6 +175,16 @@ export const useStore = create<State>((set, get) => ({
     api.prompts.onCancel((id) => set({ prompts: get().prompts.filter((p) => p.id !== id) }))
 
     api.sftp.onTransfer((t) => set({ transfers: { ...get().transfers, [t.id]: t } }))
+    api.sftp.onEdit((ev) => {
+      if (ev.state === 'opened') get().toast('info', `Opened ${ev.name}. Each time you save it in your editor, it's uploaded to the server.`)
+      else if (ev.state === 'saved') get().toast('success', `Saved ${ev.name} to the server`)
+      else if (ev.state === 'error') get().toast('error', `${ev.name}: ${ev.message ?? 'not saved'}`)
+    })
+
+    // back online: don't wait for the next scheduled try
+    globalThis.addEventListener?.('online', () => {
+      for (const s of Object.values(get().sessions)) if (s.retry && s.retry.at > 0) void get().reconnect(s.id, true)
+    })
     }
   },
 
@@ -172,35 +215,54 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  async reconnect(sessionId) {
+  async reconnect(sessionId, auto = false) {
+    clearTimeout(retryTimers.get(sessionId))
+    retryTimers.delete(sessionId)
     const old = get().sessions[sessionId]
     if (!old) return
     const host = get().hosts.find((h) => h.id === old.hostId)
-    if (!host) return get().toast('error', 'This host no longer exists')
-    try {
-      const id = await api.ssh.open(old.hostId, 120, 32)
-      const sessions = { ...get().sessions }
-      delete sessions[sessionId]
-      sessions[id] = {
-        ...old,
-        id,
-        label: host.label,
-        status: 'connecting',
-        message: undefined,
-        stats: undefined,
-        cpuHistory: [],
-        netHistory: [],
-        forwards: [],
-        filesOpened: old.view === 'files'
+    if (!host) {
+      get().stopRetry(sessionId)
+      return get().toast('error', 'This host no longer exists')
+    }
+    // Same session id: the tab, the terminal's scrollback and the file panes carry on.
+    terminalNotice(sessionId, auto && old.retry ? `Reconnecting (attempt ${old.retry.attempt})…` : 'Reconnecting…')
+    set({
+      sessions: {
+        ...get().sessions,
+        [sessionId]: {
+          ...old,
+          label: host.label,
+          subtitle: `${host.username ? host.username + '@' : ''}${host.hostname}`,
+          status: 'connecting',
+          message: 'Reconnecting…',
+          stats: undefined,
+          cpuHistory: [],
+          netHistory: [],
+          forwards: [],
+          retry: auto && old.retry ? { attempt: old.retry.attempt, at: 0 } : undefined
+        }
       }
-      disposeTerminal(sessionId)
-      set({ sessions, tabs: get().tabs.map((t) => (t === sessionId ? id : t)), active: id })
+    })
+    const size = terminalControls(sessionId)?.size() ?? { cols: 120, rows: 32 }
+    try {
+      await api.ssh.open(old.hostId, size.cols, size.rows, sessionId)
     } catch (e) {
-      get().toast('error', errorText(e))
+      const cur = get().sessions[sessionId]
+      if (cur) set({ sessions: { ...get().sessions, [sessionId]: { ...cur, status: 'error', message: errorText(e), retry: undefined } } })
     }
   },
 
+  stopRetry(sessionId) {
+    clearTimeout(retryTimers.get(sessionId))
+    retryTimers.delete(sessionId)
+    const s = get().sessions[sessionId]
+    if (s?.retry) set({ sessions: { ...get().sessions, [sessionId]: { ...s, retry: undefined } } })
+  },
+
   closeTab(sessionId) {
+    clearTimeout(retryTimers.get(sessionId))
+    retryTimers.delete(sessionId)
     void api.ssh.close(sessionId)
     void api.sftp.clearTransfers(sessionId)
     disposeTerminal(sessionId)

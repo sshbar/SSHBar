@@ -1,16 +1,35 @@
 import { ArrowRightLeft, Braces, FolderOpen, LoaderCircle, Pencil, RotateCw, SquareTerminal, TriangleExclamationPoint, Unplug } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { useStore } from '../store'
 import { TerminalPane } from './TerminalPane'
 import { FileManager } from './FileManager'
 import { PortsPanel } from './PortsPanel'
 import { api } from '../api'
 
+/** Seconds until `at`, ticking down once a second. */
+function useCountdown(at: number | undefined): number {
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    if (!at) return
+    setNow(Date.now()) // start from the real time, not when the tab was opened
+    const t = setInterval(() => setNow(Date.now()), 500)
+    return () => clearInterval(t)
+  }, [at])
+  return at ? Math.max(0, Math.ceil((at - now) / 1000)) : 0
+}
+
 export function SessionView({ id, visible }: { id: string; visible: boolean }) {
   const s = useStore((st) => st.sessions[id])
   const setView = useStore((st) => st.setView)
   const reconnect = useStore((st) => st.reconnect)
   const host = useStore((st) => st.hosts.find((h) => h.id === s?.hostId))
+  const retryIn = useCountdown(s?.retry?.at || undefined)
   if (!s) return null
+  // a deliberate disconnect or cancel also ends automatic reconnection
+  const disconnect = (): void => {
+    useStore.getState().stopRetry(id)
+    void api.ssh.close(id)
+  }
 
   const connected = s.status === 'connected'
   const busy = s.status === 'connecting' || s.status === 'authenticating'
@@ -55,7 +74,7 @@ export function SessionView({ id, visible }: { id: string; visible: boolean }) {
             <RotateCw size={13} /> Reconnect
           </button>
         ) : (
-          <button className="btn sm" onClick={() => void api.ssh.close(id)} disabled={!connected && !busy}>
+          <button className="btn sm" onClick={disconnect} disabled={!connected && !busy}>
             <Unplug size={13} /> Disconnect
           </button>
         )}
@@ -82,13 +101,34 @@ export function SessionView({ id, visible }: { id: string; visible: boolean }) {
             <div className="overlay-card">
               <LoaderCircle className="spin" size={26} />
               <div>{s.message ?? 'Connecting…'}</div>
-              <button className="btn sm" onClick={() => void api.ssh.close(id)}>
+              {s.retry && <div className="muted small">Attempt {s.retry.attempt}</div>}
+              <button className="btn sm" onClick={disconnect}>
                 Cancel
               </button>
             </div>
           </div>
         )}
-        {ended && (
+        {ended && s.retry && (
+          <div className="overlay soft">
+            <div className="overlay-card">
+              <RotateCw size={26} />
+              <div className="overlay-title">Connection lost</div>
+              {s.message && <div className="muted">{s.message}</div>}
+              <div>
+                Reconnecting in {retryIn} s{s.retry.attempt > 1 ? ` (attempt ${s.retry.attempt})` : ''}
+              </div>
+              <div className="row gap">
+                <button className="btn primary" onClick={() => void reconnect(id, true)}>
+                  <RotateCw size={14} /> Reconnect now
+                </button>
+                <button className="btn" onClick={() => useStore.getState().stopRetry(id)}>
+                  Stop trying
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {ended && !s.retry && (
           <div className="overlay soft">
             <div className={`overlay-card ${s.status === 'error' ? 'err' : ''}`}>
               {s.status === 'error' ? <TriangleExclamationPoint size={26} /> : <Unplug size={26} />}

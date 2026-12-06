@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { hostsFromSshConfig, parseSshConfig } from '../src/main/sshconfig'
 import { extractPassword, extractSshKey } from '../src/main/protonpass'
+import { sanitizeHost } from '../src/shared/hostModel'
 
 describe('~/.ssh/config import', () => {
   const cfg = `
@@ -51,6 +52,30 @@ Match host foo
   it('prefers the agent when one is running', () => {
     const hosts = hostsFromSshConfig(parseSshConfig('Host a\n  HostName a.example\n', '/x'), { hasAgent: true })
     expect(hosts[0].auth).toMatchObject({ method: 'agent', agent: 'system' })
+  })
+})
+
+describe('agent forwarding setting', () => {
+  it('imports ForwardAgent yes, first match wins, off otherwise', () => {
+    const text = `
+Host git
+  HostName git.example
+  ForwardAgent yes
+Host plain
+  HostName plain.example
+Host *
+  ForwardAgent no
+`
+    const hosts = hostsFromSshConfig(parseSshConfig(text, '/x'), { hasAgent: true })
+    expect(hosts.find((h) => h.label === 'git')?.forwardAgent).toBe(true)
+    expect(hosts.find((h) => h.label === 'plain')?.forwardAgent).toBe(false)
+  })
+
+  it('is off for hosts saved or synced before the setting existed', () => {
+    const old = { id: 'x', hostname: 'old.example', port: 22, username: '', auth: undefined } as never
+    expect(sanitizeHost(old).forwardAgent).toBe(false)
+    expect(sanitizeHost({ ...(old as object), forwardAgent: 'yes' } as never).forwardAgent).toBe(false)
+    expect(sanitizeHost({ ...(old as object), forwardAgent: true } as never).forwardAgent).toBe(true)
   })
 })
 

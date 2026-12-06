@@ -22,6 +22,8 @@ export function sanitizeSettings(raw: Partial<Settings>): Settings {
       : d.terminalCursorStyle,
     statsIntervalSec: clampInt(raw.statsIntervalSec, 1, 60, d.statsIntervalSec),
     snippetSuggestions: raw.snippetSuggestions !== false,
+    autoReconnect: raw.autoReconnect !== false,
+    editorCommand: typeof raw.editorCommand === 'string' ? raw.editorCommand.trim().slice(0, 1000) : '',
     checkForUpdates: raw.checkForUpdates !== false,
     skippedUpdate: typeof raw.skippedUpdate === 'string' ? raw.skippedUpdate.slice(0, 64) : '',
     sync: {

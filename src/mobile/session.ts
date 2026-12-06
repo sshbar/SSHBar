@@ -32,6 +32,8 @@ const MAX_HOPS = 8
 export class MobileSession {
   status: SessionStatus = 'connecting'
   private closed = false
+  /** got as far as a working shell, so a later drop is worth reconnecting */
+  private wasConnected = false
   private username: string
   /** jump-host sessions this connection is tunnelled through (closest first) */
   private jumps: MobileSession[] = []
@@ -73,6 +75,7 @@ export class MobileSession {
       await Native.sshShell({ id: this.nativeId, cols: this.size.cols, rows: this.size.rows })
       this.shellOpen = true
       this.setStatus('connected')
+      this.wasConnected = true
       this.startStats()
     } catch (e) {
       this.fail(e instanceof CancelledError ? 'Connection cancelled' : nativeError(e).message)
@@ -326,8 +329,9 @@ export class MobileSession {
   /** The native connection with this id went away. */
   onNativeClosed(nativeId: string, reason: string): void {
     if (this.closed || !this.ownsNativeId(nativeId)) return
-    if (nativeId === this.nativeId) this.close(reason || 'Connection closed')
-    else if (this.status === 'connected') this.close(`Jump host disconnected${reason ? `: ${reason}` : ''}`)
+    // "Shell exited" is the native side's word for a shell that ended on purpose (exit, logout)
+    if (nativeId === this.nativeId) this.close(reason || 'Connection closed', reason !== 'Shell exited')
+    else if (this.status === 'connected') this.close(`Jump host disconnected${reason ? `: ${reason}` : ''}`, true)
   }
 
   /** The (sub)session — target or one of its jump hosts — behind a native connection id. */
@@ -358,16 +362,17 @@ export class MobileSession {
     this.status = 'error'
     this.deps.emit({ type: 'status', sessionId: this.id, status: 'error', message })
     this.teardown()
-    this.deps.emit({ type: 'closed', sessionId: this.id, reason: message })
+    this.deps.emit({ type: 'closed', sessionId: this.id, reason: message, lost: this.wasConnected })
   }
 
-  close(reason = 'Disconnected'): void {
+  /** `lost`: the connection dropped rather than being ended on purpose (only counts once connected). */
+  close(reason = 'Disconnected', lost = false): void {
     if (this.closed) return
     this.closed = true
     this.status = 'closed'
     this.deps.emit({ type: 'status', sessionId: this.id, status: 'closed', message: reason })
     this.teardown()
-    this.deps.emit({ type: 'closed', sessionId: this.id, reason })
+    this.deps.emit({ type: 'closed', sessionId: this.id, reason, lost: lost && this.wasConnected })
   }
 
   private teardown(): void {

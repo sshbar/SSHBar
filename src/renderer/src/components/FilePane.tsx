@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   File as FileIcon,
+  FilePen,
   Folder,
   FolderPlus,
   House,
@@ -32,6 +33,8 @@ export interface FileSource {
   join(dir: string, name: string): Promise<string> | string
   /** Double-click on a file */
   open(entry: FileEntry): void
+  /** Edit a file in the local editor (remote files) */
+  edit?(entry: FileEntry): void
 }
 
 export const DRAG_MIME = 'application/x-sshbar-files'
@@ -256,6 +259,16 @@ export function FilePane({
           >
             <Pencil size={15} />
           </button>
+          {source.edit && (
+            <button
+              className="icon-btn"
+              title="Edit in your editor (saves go back to the server)"
+              onClick={() => selectedEntries.length === 1 && source.edit?.(selectedEntries[0])}
+              disabled={disabled || selectedEntries.length !== 1 || selectedEntries[0].kind !== 'file'}
+            >
+              <FilePen size={15} />
+            </button>
+          )}
           <button
             className="icon-btn danger"
             title={source.kind === 'local' ? 'Move to trash (Del)' : 'Delete (Del)'}

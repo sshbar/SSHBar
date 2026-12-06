@@ -32,6 +32,8 @@ export function disposeTerminal(sessionId: string): void {
 export interface TerminalControls {
   paste(text: string): void
   focus(): void
+  /** current size in character cells (sent when reconnecting, as the terminal doesn't resize then) */
+  size(): { cols: number; rows: number }
 }
 
 const controls = new Map<string, TerminalControls>()
