@@ -1,6 +1,7 @@
 // Updating the Linux AppImage in place. Downloading each new version from the release page leaves the
 // old AppImage next to it, so the app does it itself: fetch the new AppImage into the same folder,
 // check it against the release's SHA256SUMS.txt, and put it where the old one was.
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -107,6 +108,16 @@ export async function installAppImageUpdate(o: AppImageUpdate): Promise<string> 
     if (o.launchersDir) await repointLaunchers(o.launchersDir, o.current, target)
   }
   return target
+}
+
+/**
+ * Start `appImage` once process `pid` (this app) has exited and released its single-instance lock.
+ * Not app.relaunch(): its helper runs from the old AppImage's mount, which is gone once the old app quits.
+ * Gives up after a minute if this app is still running, rather than starting a second copy.
+ */
+export function startAfterExit(appImage: string, args: string[], pid: number = process.pid): void {
+  const script = 'i=0; while kill -0 "$1" 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && exit 0; sleep 0.2; done; shift; exec "$@"'
+  spawn('/bin/sh', ['-c', script, 'sshbar-restart', String(pid), appImage, ...args], { detached: true, stdio: 'ignore' }).unref()
 }
 
 /** Menu entries made for the old file (by AppImageLauncher, Gear Lever, or by hand) start the new one instead. */

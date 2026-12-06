@@ -1,9 +1,10 @@
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checksumFor, installAppImageUpdate, repointLaunchers, runningAppImage, updatedPath } from '../src/main/appImageUpdate'
+import { checksumFor, installAppImageUpdate, repointLaunchers, runningAppImage, startAfterExit, updatedPath } from '../src/main/appImageUpdate'
 
 describe('AppImage update: names and checksums', () => {
   it('runs only from an x86_64 AppImage on Linux', () => {
@@ -132,6 +133,18 @@ describe('AppImage update: installing', () => {
     const missing = join(dir, 'gone', 'SSHbar-1.0.1-x86_64.AppImage')
     await expect(installAppImageUpdate({ current: missing, currentVersion: '1.0.1', version: '1.1.0', fetch: github().fetch })).rejects.toThrow(/Can't write to .*release page/)
     expect(existsSync(join(dir, 'gone'))).toBe(false)
+  })
+
+  // the real restart was checked by hand on an AppImage in WSL; this covers the waiting
+  it.skipIf(process.platform === 'win32')('starts the new version only after the old app has exited', async () => {
+    const oldApp = spawn('sleep', ['1'])
+    const started = join(dir, 'started')
+    startAfterExit('/bin/sh', ['-c', `echo "$0 $1" > "${started}"`, 'with', 'args'], oldApp.pid)
+    await new Promise((r) => setTimeout(r, 500))
+    expect(existsSync(started)).toBe(false)
+    await new Promise((r) => oldApp.on('exit', r))
+    for (let i = 0; i < 30 && !existsSync(started); i++) await new Promise((r) => setTimeout(r, 100))
+    expect(readFileSync(started, 'utf8').trim()).toBe('with args')
   })
 
   it('skips launcher folders it cannot read', async () => {

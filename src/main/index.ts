@@ -29,7 +29,7 @@ import { FileSync } from './fileSync'
 import { passRef, type PassSecret } from '../shared/vaultSync'
 import { SnippetStore } from './store/snippets'
 import { checkForUpdate } from '../shared/updateCheck'
-import { installAppImageUpdate, runningAppImage } from './appImageUpdate'
+import { installAppImageUpdate, runningAppImage, startAfterExit } from './appImageUpdate'
 import { convertTermix, isTermixExport } from './importers/termix'
 import { RemoteEdits, editorLauncher } from './remoteEdit'
 
@@ -804,7 +804,7 @@ async function restartIntoUpdate(): Promise<void> {
   if (!installedAppImage) return
   if (needsQuitConfirmation() && !(await confirmQuit('Restart'))) return
   quitConfirmed = true
-  app.relaunch({ execPath: installedAppImage, args: process.argv.slice(1) })
+  startAfterExit(installedAppImage, process.argv.slice(1))
   app.quit()
 }
 
