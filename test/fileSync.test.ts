@@ -180,7 +180,9 @@ describe('encrypted sync file across devices', () => {
 
   it('rejects a corrupted file without touching local data', async () => {
     const before = a.hosts.list().length
-    writeFileSync(path, readFileSync(path, 'utf8').replace(/"data": "./, '"data": "A'))
+    // change the first character of the ciphertext (always to a different one: the data is random,
+    // so it is sometimes already "A", and then nothing would be corrupted)
+    writeFileSync(path, readFileSync(path, 'utf8').replace(/"data": "(.)/, (_m, c: string) => `"data": "${c === 'A' ? 'B' : 'A'}`))
     const res = await a.sync.sync()
     expect(res.ok).toBe(false)
     expect(a.hosts.list()).toHaveLength(before)
