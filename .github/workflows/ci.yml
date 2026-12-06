@@ -27,6 +27,7 @@ jobs:
       - name: Integration tests against OpenSSH servers in Docker
         run: |
           eval "$(scripts/it-server.sh)"
+          eval "$(ssh-agent -s)" # for the agent forwarding test
           SSHBAR_IT_JUMP=1 npx vitest run test/ssh.integration.test.ts
       - name: Stop test servers
         if: always()

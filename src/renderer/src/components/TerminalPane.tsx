@@ -92,7 +92,8 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
     fitRef.current = fit
     const unregister = registerTerminalControls(sessionId, {
       paste: (text) => term.paste(text),
-      focus: () => term.focus()
+      focus: () => term.focus(),
+      size: () => ({ cols: term.cols, rows: term.rows })
     })
 
     const line = new InputLine()

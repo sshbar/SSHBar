@@ -274,6 +274,14 @@ export function SettingsView() {
           <input type="checkbox" checked={s.snippetSuggestions} onChange={(e) => void update({ snippetSuggestions: e.target.checked })} />
           Suggest matching snippets while typing a command
         </label>
+        <label className="check">
+          <input type="checkbox" checked={s.autoReconnect} onChange={(e) => void update({ autoReconnect: e.target.checked })} />
+          Reconnect by itself when a connection drops
+        </label>
+        <p className="muted small">
+          After a network change, sleep or a server restart, SSHbar keeps trying for about 10 minutes, in the same tab. It stops if you
+          disconnect, the shell exits, or the server asks for a password and you cancel.
+        </p>
         <p className="muted small">
           {api.platform === 'android'
             ? 'After 3 letters, tap a suggestion to fill it in. It never runs by itself: press Enter to run it.'
@@ -303,6 +311,31 @@ export function SettingsView() {
         </label>
         <p className="muted small">Applies to new connections.</p>
       </Section>
+
+      {api.platform !== 'android' && (
+        <Section
+          title="Editing remote files"
+          desc="In the file manager, select a remote file and press Edit. It opens on this computer, and every save goes back to the server."
+        >
+          <label className="field">
+            <span>Editor</span>
+            <input
+              className="mono"
+              defaultValue={s.editorCommand}
+              placeholder={api.platform === 'win32' ? String.raw`e.g. code, or "C:\Program Files\Notepad++\notepad++.exe"` : 'e.g. code, subl, gedit'}
+              onBlur={(e) => void update({ editorCommand: e.target.value })}
+            />
+          </label>
+          <p className="muted small">
+            Leave it empty to use the app your system opens that file type with.{' '}
+            {api.platform === 'win32'
+              ? 'Scripts and programs (.bat, .ps1, .exe…) open in Notepad instead, so they never run.'
+              : api.platform === 'darwin'
+                ? 'Scripts open in TextEdit instead, so they never run.'
+                : ''}
+          </p>
+        </Section>
+      )}
 
       <Section title="Security">
         <div className="status-line">
@@ -369,6 +402,11 @@ export function SettingsView() {
           <div>
             <div>
               <b>SSHbar</b> {info ? `v${info.version}` : ''} <span className="muted small">· MIT license</span>
+            </div>
+            <div className="small">
+              <a href="#" onClick={(e) => (e.preventDefault(), void api.openExternal('https://sshbar.dev'))}>
+                sshbar.dev
+              </a>
             </div>
             <div className="muted small">
               Made by Nicolae Orlov ·{' '}

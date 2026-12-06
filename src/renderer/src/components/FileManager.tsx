@@ -65,9 +65,10 @@ export function FileManager({ sessionId, connected }: { sessionId: string; conne
       rename: (a, b) => api.sftp.rename(sessionId, a, b),
       remove: (paths) => api.sftp.remove(sessionId, paths),
       join: posixJoin,
-      open: (e) => startTransfer('download', [e.path])
+      open: (e) => startTransfer('download', [e.path]),
+      edit: (e) => void api.sftp.edit(sessionId, e.path).catch((err) => toast('error', errorText(err)))
     }),
-    [sessionId, startTransfer]
+    [sessionId, startTransfer, toast]
   )
 
   // Refresh the destination pane when a transfer into it finishes.

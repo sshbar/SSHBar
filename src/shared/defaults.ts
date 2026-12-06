@@ -19,6 +19,7 @@ export function emptyHost(): HostInput {
     auth: structuredClone(DEFAULT_AUTH),
     jumpHostId: '',
     forwards: [],
+    forwardAgent: false,
     tags: [],
     notes: ''
   }
@@ -34,6 +35,8 @@ export const DEFAULT_SETTINGS: Settings = {
   terminalCursorStyle: 'block',
   statsIntervalSec: 3,
   snippetSuggestions: true,
+  autoReconnect: true,
+  editorCommand: '',
   checkForUpdates: true,
   skippedUpdate: '',
   sync: {

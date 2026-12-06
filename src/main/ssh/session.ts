@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import { connect as netConnect, type Socket } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { homedir } from 'node:os'
-import { Client, utils, type ClientChannel, type SFTPWrapper, type AnyAuthMethod, type Prompt } from 'ssh2'
+import { Client, utils, type ClientChannel, type SFTPWrapper, type AnyAuthMethod, type Prompt, type ShellOptions } from 'ssh2'
 import type { Host, PromptRequest, PromptResponse, SecretKind, SessionEvent, SessionStatus, Settings } from '../../shared/types'
 import type { KnownHostsStore } from '../store/knownHosts'
 import { fingerprint, keyTypeOf } from '../store/knownHosts'
@@ -73,6 +73,12 @@ export class SshSession {
   private lastError = ''
   /** Latest terminal size requested by the UI (may arrive before the shell exists). */
   private size = { cols: 80, rows: 24 }
+  /** Agent the server may use through agent forwarding (only for this host, never its jump hosts). */
+  private agentForSharing?: string
+  /** The session got as far as a working shell (so a later drop is worth reconnecting). */
+  private wasConnected = false
+  /** The remote shell reported its exit status: it ended on purpose (`exit`, logout). */
+  private shellExited = false
 
   constructor(
     readonly id: string,
@@ -103,10 +109,15 @@ export class SshSession {
 
   async start(cols: number, rows: number): Promise<void> {
     try {
+      if (this.host.forwardAgent) {
+        this.agentForSharing = await this.deps.agentSocket({ ...this.host, auth: { ...this.host.auth, agent: this.host.auth.method === 'agent' ? this.host.auth.agent : 'system' } })
+        if (!this.agentForSharing) this.notice('Agent forwarding is on for this host, but no SSH agent is running on this computer.')
+      }
       await this.establish(new Set())
       if (!this.sizeSet) this.size = { cols, rows }
       await this.openShell(this.size.cols, this.size.rows)
       this.setStatus('connected')
+      this.wasConnected = true
       this.startStats()
       for (const f of this.host.forwards.filter((x) => x.autoStart)) void this.startForward(f)
     } catch (e) {
@@ -170,7 +181,7 @@ export class SshSession {
       this.setStatus(ev.status, `${jumpHost.label}: ${ev.message ?? ''}`)
     } else if (ev.type === 'closed' && !this.closed && this.status === 'connected') {
       // everything tunnelled through the jump host is gone with it
-      this.close(`Jump host ${jumpHost.label} disconnected${ev.reason ? `: ${ev.reason}` : ''}`)
+      this.close(`Jump host ${jumpHost.label} disconnected${ev.reason ? `: ${ev.reason}` : ''}`, true)
     }
   }
 
@@ -250,6 +261,8 @@ export class SshSession {
       this.client.connect({
         sock: this.sock,
         username: this.username,
+        // Only makes the agent available; it's requested for the shell alone (see openShell).
+        ...(this.agentForSharing ? { agent: this.agentForSharing } : {}),
         readyTimeout: 10 * 60_000, // our own timers handle network stalls; this only bounds human prompts
         keepaliveInterval: 15_000,
         keepaliveCountMax: 4,
@@ -471,16 +484,39 @@ export class SshSession {
 
   // ---------- shell ----------
 
-  private openShell(cols: number, rows: number): Promise<void> {
+  /** A line of SSHbar's own in the terminal (dimmed), e.g. a warning that doesn't stop the session. */
+  private notice(text: string): void {
+    this.deps.emit({ type: 'data', sessionId: this.id, data: new TextEncoder().encode(`\x1b[2m[SSHbar] ${text}\x1b[0m\r\n`) })
+  }
+
+  private async openShell(cols: number, rows: number): Promise<void> {
+    if (!this.agentForSharing) return this.requestShell(cols, rows, false)
+    try {
+      await this.requestShell(cols, rows, true)
+    } catch (e) {
+      // A server that refuses agent forwarding (AllowAgentForwarding no) fails the whole channel: retry without it.
+      if (this.closed || !/agent forwarding/i.test((e as Error).message)) throw e
+      this.notice('The server refused agent forwarding (AllowAgentForwarding is off), so your SSH agent is not available there.')
+      await this.requestShell(cols, rows, false)
+    }
+  }
+
+  private requestShell(cols: number, rows: number, agentForward: boolean): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.client.shell({ term: 'xterm-256color', cols, rows }, { env: { COLORTERM: 'truecolor' } }, (err, stream) => {
+      // ssh2 supports `agentForward` on shell() (it asks for auth-agent@openssh.com); its types don't list it
+      const opts = { env: { COLORTERM: 'truecolor' }, agentForward } as ShellOptions
+      this.client.shell({ term: 'xterm-256color', cols, rows }, opts, (err, stream) => {
         if (err) return reject(new Error(`Could not open a shell: ${err.message}`))
         this.shell = stream
         stream.on('data', (d: Buffer) => this.deps.emit({ type: 'data', sessionId: this.id, data: new Uint8Array(d) }))
         stream.stderr.on('data', (d: Buffer) => this.deps.emit({ type: 'data', sessionId: this.id, data: new Uint8Array(d) }))
+        stream.on('exit', () => {
+          this.shellExited = true
+        })
         stream.on('close', () => {
           this.shell = undefined
-          this.close('Shell exited')
+          if (this.shellExited) this.close('Shell exited')
+          else this.close(this.lastError || 'Connection lost', true)
         })
         resolve()
       })
@@ -587,7 +623,8 @@ export class SshSession {
     this.clearHandshakeTimer()
     this.setStatusForce('error', message)
     this.teardown()
-    this.deps.emit({ type: 'closed', sessionId: this.id, reason: message })
+    // an error after the shell was up is a dropped connection (reset, keepalive timeout)
+    this.deps.emit({ type: 'closed', sessionId: this.id, reason: message, lost: this.wasConnected })
   }
 
   private setStatusForce(status: SessionStatus, message?: string): void {
@@ -596,16 +633,17 @@ export class SshSession {
   }
 
   private handleClose(): void {
-    this.close(this.lastError || 'Connection closed')
+    this.close(this.lastError || 'Connection closed', true)
   }
 
-  close(reason = 'Disconnected'): void {
+  /** `lost`: the connection dropped rather than being ended on purpose (only counts once connected). */
+  close(reason = 'Disconnected', lost = false): void {
     if (this.closed) return
     this.closed = true
     this.clearHandshakeTimer()
     this.setStatusForce('closed', reason)
     this.teardown()
-    this.deps.emit({ type: 'closed', sessionId: this.id, reason })
+    this.deps.emit({ type: 'closed', sessionId: this.id, reason, lost: lost && this.wasConnected })
   }
 
   private teardown(): void {

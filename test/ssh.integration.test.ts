@@ -223,6 +223,44 @@ d('SSH session against a real server', () => {
     const t = harness({ port: 1, auth: { method: 'password', password: { source: 'prompt' } } as Host['auth'] }, [])
     void t.s.start(80, 24)
     expect(await t.settled).toMatch(/Connection refused/)
+    const closed = t.events.find((e) => e.type === 'closed') as Extract<SessionEvent, { type: 'closed' }>
+    expect(closed.lost).toBe(false) // it never worked: nothing to reconnect to
+  })
+
+  const keyAuth = (): Host['auth'] => ({ method: 'key', key: { source: 'file', path: join(KEYDIR!, 'id_plain') } }) as Host['auth']
+  const closedEvent = (events: SessionEvent[]) => events.find((e) => e.type === 'closed') as Extract<SessionEvent, { type: 'closed' }> | undefined
+
+  it('typing exit ends the session for good; a dropped connection is reported as lost', async () => {
+    const a = harness({ auth: keyAuth() }, [])
+    void a.s.start(80, 24)
+    expect(await a.settled).toBe('connected')
+    a.s.write('exit\n')
+    await waitFor(() => !!closedEvent(a.events))
+    expect(closedEvent(a.events)).toMatchObject({ reason: 'Shell exited', lost: false })
+
+    const b = harness({ auth: keyAuth() }, [])
+    void b.s.start(80, 24)
+    expect(await b.settled).toBe('connected')
+    ;(b.s as unknown as { sock: { destroy(): void } }).sock.destroy() // the network goes away
+    await waitFor(() => !!closedEvent(b.events))
+    expect(closedEvent(b.events)?.lost).toBe(true)
+  })
+
+  it('agent forwarding: works with an agent, and the shell still opens without one', async () => {
+    const none = harness({ auth: keyAuth(), forwardAgent: true }, [])
+    void none.s.start(80, 24)
+    expect(await none.settled).toBe('connected')
+    await waitFor(() => none.out().includes('no SSH agent is running'))
+    none.s.close()
+
+    const sock = process.env.SSH_AUTH_SOCK
+    if (!sock) return // CI starts an ssh-agent; locally there may be none
+    const t = harness({ auth: keyAuth(), forwardAgent: true }, [], { agentSocket: async () => sock })
+    void t.s.start(80, 24)
+    expect(await t.settled).toBe('connected')
+    t.s.write('echo "FWD=[$SSH_AUTH_SOCK]"\n')
+    await waitFor(() => /FWD=\[\/.+\]/.test(t.out()))
+    t.s.close()
   })
 })
 
@@ -313,6 +351,7 @@ dj('jump hosts (ProxyJump)', () => {
     await waitFor(() => t.events.some((e) => e.type === 'closed'))
     const closed = t.events.find((e) => e.type === 'closed') as Extract<SessionEvent, { type: 'closed' }>
     expect(closed.reason).toMatch(/Jump host bastion disconnected|closed/i)
+    expect(closed.lost).toBe(true)
   })
 
   it('attributes failures to the jump host', async () => {

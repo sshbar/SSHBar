@@ -132,6 +132,7 @@ export function hostsFromSshConfig(blocks: Block[], env: { hasAgent: boolean; de
     h.port = Number(opts.get('port')) || 22
     h.username = opts.get('user') ?? ''
     h.group = 'Imported'
+    h.forwardAgent = opts.get('forwardagent')?.toLowerCase() === 'yes'
     // Mirror what `ssh` would do: explicit IdentityFile, else the agent, else a default key, else password.
     const identity = opts.get('identityfile')
     const agentSock = opts.get('identityagent')

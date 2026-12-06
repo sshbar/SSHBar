@@ -1,5 +1,6 @@
 import type {
   DirListing,
+  EditEvent,
   FileSyncStatus,
   SmbEntry,
   SmbLogin,
@@ -103,7 +104,8 @@ export interface SSHbarApi {
   }
 
   ssh: {
-    open(hostId: string, cols: number, rows: number): Promise<string>
+    /** Connect to a host. Pass the id of an ended session to reconnect it in place (same tab and terminal). */
+    open(hostId: string, cols: number, rows: number, reuseSessionId?: string): Promise<string>
     write(sessionId: string, data: string): void
     resize(sessionId: string, cols: number, rows: number): void
     close(sessionId: string): Promise<void>
@@ -130,6 +132,9 @@ export interface SSHbarApi {
     cancelTransfer(transferId: string): Promise<void>
     clearTransfers(sessionId: string): Promise<void>
     onTransfer(cb: (t: TransferInfo) => void): Unsubscribe
+    /** Open a remote file in the local editor; every save is uploaded back. */
+    edit(sessionId: string, remotePath: string): Promise<void>
+    onEdit(cb: (ev: EditEvent) => void): Unsubscribe
   }
 
   local: {

@@ -71,3 +71,23 @@ export async function localRename(from: string, to: string): Promise<void> {
   }
   await fs.rename(from, to)
 }
+
+/** File types the OS runs (rather than opens in a viewer) when you open them. */
+const RUNNABLE_EXT: Record<string, string[]> = {
+  win32: ['.exe', '.com', '.bat', '.cmd', '.msi', '.msix', '.appx', '.ps1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.hta', '.scr', '.pif', '.cpl', '.lnk', '.reg', '.jar', '.application', '.url'],
+  darwin: ['.app', '.command', '.tool', '.sh', '.pkg', '.mpkg', '.jar', '.terminal', '.workflow'],
+  linux: ['.sh', '.run', '.bin', '.appimage', '.desktop', '.jar', '.deb', '.rpm', '.py', '.pl']
+}
+
+/** Would opening this file run a program? (By type, or an executable bit on macOS/Linux.) */
+export async function isRunnable(path: string, platform: string = process.platform): Promise<boolean> {
+  const ext = parse(path).ext.toLowerCase()
+  if ((RUNNABLE_EXT[platform] ?? RUNNABLE_EXT.linux).includes(ext)) return true
+  if (platform === 'win32') return false
+  try {
+    const st = await fs.stat(path)
+    return st.isFile() && (st.mode & 0o111) !== 0
+  } catch {
+    return false
+  }
+}

@@ -8,6 +8,7 @@ import type { PromptRequest, SessionEvent } from '../src/shared/types'
 type Listener<T> = (v: T) => void
 const listeners = { ssh: [] as Listener<SessionEvent>[], prompt: [] as Listener<PromptRequest>[] }
 const noop = () => () => undefined
+const sshOpen = vi.fn(async (_hostId: string, _cols: number, _rows: number, reuse?: string) => reuse ?? 'new-id')
 
 ;(globalThis as unknown as { window: unknown }).window = {
   sshbar: {
@@ -15,6 +16,8 @@ const noop = () => () => undefined
     hosts: { list: async () => [], onChanged: noop },
     settings: { get: async () => ({}), onChanged: noop },
     ssh: {
+      open: sshOpen,
+      close: async () => undefined,
       onEvent: (cb: Listener<SessionEvent>) => {
         listeners.ssh.push(cb)
         return () => undefined
@@ -27,7 +30,7 @@ const noop = () => () => undefined
       },
       onCancel: noop
     },
-    sftp: { onTransfer: noop },
+    sftp: { onTransfer: noop, onEdit: noop },
     fileSync: { status: async () => null, onStatus: noop },
     snippets: { list: async () => [], onChanged: noop }
   }
@@ -55,5 +58,93 @@ describe('renderer store', () => {
     for (const l of listeners.prompt) l(req)
     for (const l of listeners.prompt) l(req)
     expect(useStore.getState().prompts.map((p) => p.id)).toEqual(['p1'])
+  })
+
+  describe('automatic reconnection', () => {
+    const host = { id: 'h1', label: 'web', hostname: 'web.example', username: 'deploy' }
+    const emit = (ev: SessionEvent): void => {
+      for (const l of listeners.ssh) l(ev)
+    }
+    const setup = async (autoReconnect = true) => {
+      const { useStore } = await import('../src/renderer/src/store')
+      await useStore.getState().init()
+      sshOpen.mockClear()
+      useStore.setState({
+        settings: { autoReconnect } as never,
+        hosts: [host] as never,
+        sessions: {
+          s9: { id: 's9', hostId: 'h1', label: 'web', subtitle: '', status: 'connected', cpuHistory: [], netHistory: [], view: 'terminal', filesOpened: false, forwards: [] }
+        },
+        tabs: ['s9']
+      })
+      return useStore
+    }
+
+    it('reconnects a dropped connection in the same tab, then stops counting once connected', async () => {
+      vi.useFakeTimers()
+      try {
+        const useStore = await setup()
+        emit({ type: 'status', sessionId: 's9', status: 'closed', message: 'Connection lost' })
+        emit({ type: 'closed', sessionId: 's9', reason: 'Connection lost', lost: true })
+        expect(useStore.getState().sessions.s9.retry?.attempt).toBe(1)
+        expect(sshOpen).not.toHaveBeenCalled()
+
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(sshOpen).toHaveBeenCalledWith('h1', 120, 32, 's9')
+        expect(useStore.getState().tabs).toEqual(['s9'])
+
+        // the server is still down: the next try waits longer
+        emit({ type: 'status', sessionId: 's9', status: 'error', message: 'Connection refused' })
+        emit({ type: 'closed', sessionId: 's9', reason: 'Connection refused (web.example:22)' })
+        expect(useStore.getState().sessions.s9.retry?.attempt).toBe(2)
+        await vi.advanceTimersByTimeAsync(1999)
+        expect(sshOpen).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(sshOpen).toHaveBeenCalledTimes(2)
+
+        emit({ type: 'status', sessionId: 's9', status: 'connected' })
+        expect(useStore.getState().sessions.s9.retry).toBeUndefined()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('stops when the retry needs the user (login refused or cancelled)', async () => {
+      vi.useFakeTimers()
+      try {
+        const useStore = await setup()
+        emit({ type: 'closed', sessionId: 's9', reason: 'Connection lost', lost: true })
+        await vi.advanceTimersByTimeAsync(1000)
+        emit({ type: 'closed', sessionId: 's9', reason: 'Authentication failed: wrong username or password' })
+        expect(useStore.getState().sessions.s9.retry).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(sshOpen).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it("doesn't reconnect after exit, a deliberate disconnect, or when turned off", async () => {
+      vi.useFakeTimers()
+      try {
+        let useStore = await setup()
+        emit({ type: 'closed', sessionId: 's9', reason: 'Shell exited' })
+        expect(useStore.getState().sessions.s9.retry).toBeUndefined()
+
+        useStore = await setup()
+        emit({ type: 'closed', sessionId: 's9', reason: 'Connection lost', lost: true })
+        useStore.getState().stopRetry('s9')
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(sshOpen).not.toHaveBeenCalled()
+
+        useStore = await setup(false)
+        emit({ type: 'closed', sessionId: 's9', reason: 'Connection lost', lost: true })
+        expect(useStore.getState().sessions.s9.retry).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(sshOpen).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
   })
 })

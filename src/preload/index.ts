@@ -74,7 +74,7 @@ const api: SSHbarApi = {
   },
 
   ssh: {
-    open: (hostId, cols, rows) => invoke('ssh:open', hostId, cols, rows),
+    open: (hostId, cols, rows, reuseSessionId) => invoke('ssh:open', hostId, cols, rows, reuseSessionId),
     write: (id, data) => ipcRenderer.send('ssh:write', id, data),
     resize: (id, cols, rows) => ipcRenderer.send('ssh:resize', id, cols, rows),
     close: (id) => invoke('ssh:close', id),
@@ -100,7 +100,9 @@ const api: SSHbarApi = {
     upload: (id, localPaths, remoteDir) => invoke('sftp:upload', id, localPaths, remoteDir),
     cancelTransfer: (tid) => invoke('sftp:cancelTransfer', tid),
     clearTransfers: (id) => invoke('sftp:clearTransfers', id),
-    onTransfer: (cb) => on('transfer:update', cb)
+    onTransfer: (cb) => on('transfer:update', cb),
+    edit: (id, path) => invoke('sftp:edit', id, path),
+    onEdit: (cb) => on('edit:event', cb)
   },
 
   local: {

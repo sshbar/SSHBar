@@ -35,6 +35,8 @@ export interface Host {
   /** Connect through this saved host (ProxyJump). '' = direct connection. */
   jumpHostId: string
   forwards: PortForward[]
+  /** Let the server use this computer's SSH agent (ForwardAgent). Desktop only. */
+  forwardAgent: boolean
   tags: string[]
   notes: string
   createdAt: number
@@ -91,6 +93,10 @@ export interface Settings {
   statsIntervalSec: number
   /** offer matching snippets while typing a command in the terminal */
   snippetSuggestions: boolean
+  /** reconnect by itself when an open connection drops (network change, sleep, server restart) */
+  autoReconnect: boolean
+  /** editor for remote files, e.g. `code` (empty: the system's choice for the file type) */
+  editorCommand: string
   /** look for a newer release on GitHub when the app starts */
   checkForUpdates: boolean
   /** release the user chose to skip: no startup notice for it (a later one still shows) */
@@ -239,8 +245,19 @@ export type SessionEvent =
   | { type: 'status'; sessionId: string; status: SessionStatus; message?: string }
   | { type: 'data'; sessionId: string; data: Uint8Array }
   | { type: 'stats'; sessionId: string; stats: HostStats }
-  | { type: 'closed'; sessionId: string; reason?: string }
+  /** `lost`: an established connection dropped (network, sleep, server restart), as opposed to the
+   *  user disconnecting, the shell exiting or the connection failing to open. Worth reconnecting. */
+  | { type: 'closed'; sessionId: string; reason?: string; lost?: boolean }
   | { type: 'forwards'; sessionId: string; forwards: ForwardState[] }
+
+/** Progress of a remote file opened in the local editor. */
+export interface EditEvent {
+  sessionId: string
+  remotePath: string
+  name: string
+  state: 'opened' | 'saving' | 'saved' | 'error'
+  message?: string
+}
 
 // ---------- Prompts (main -> renderer -> main) ----------
 

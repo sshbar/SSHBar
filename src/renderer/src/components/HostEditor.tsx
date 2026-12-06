@@ -408,6 +408,19 @@ export function HostEditor({ initial }: { initial: HostInput }) {
           </div>
         )}
 
+        {(!mobile || h.forwardAgent) && (
+          <div className="field">
+            <label className="check">
+              <input type="checkbox" checked={h.forwardAgent} disabled={mobile} onChange={(e) => set('forwardAgent', e.target.checked)} />
+              Forward my SSH agent to this server{mobile ? ' (computer only)' : ''}
+            </label>
+            <p className="muted small">
+              Commands on the server, such as <code>git pull</code>, can then use the keys in your SSH agent. Only turn this on for servers you
+              trust: while you're connected, anyone with root access there can use your keys.
+            </p>
+          </div>
+        )}
+
         <div className="field">
           <span>Port forwarding</span>
           {h.forwards.length > 0 && (

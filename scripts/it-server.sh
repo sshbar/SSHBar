@@ -41,9 +41,9 @@ run "$TARGET" sb-target
 for _ in $(seq 1 60); do (echo >/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.5; done
 for _ in $(seq 1 60); do docker exec "$BASTION" test -f /config/sshd/sshd_config && break; sleep 0.5; done
 sleep 1
-# allow -L / -R / -D and jump-host forwarding on the bastion, then make sshd reload its config
+# allow -L / -R / -D, jump-host and agent forwarding on the bastion, then make sshd reload its config
 # (the pattern is anchored so it can't match this sh -c command line itself)
-docker exec "$BASTION" sh -c 'sed -i "s/^AllowTcpForwarding no/AllowTcpForwarding yes/" /config/sshd/sshd_config && kill -HUP $(pgrep -f "^sshd")'
+docker exec "$BASTION" sh -c 'sed -i -e "s/^AllowTcpForwarding no/AllowTcpForwarding yes/" -e "s/^#\{0,1\}AllowAgentForwarding no/AllowAgentForwarding yes/" /config/sshd/sshd_config && kill -HUP $(pgrep -f "^sshd")'
 sleep 1
 for _ in $(seq 1 40); do (echo >/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.5; done
 echo "export SSHBAR_IT_KEYDIR=$DIR SSHBAR_IT_PORT=$PORT"

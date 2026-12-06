@@ -194,10 +194,12 @@ export async function createMobileApi(): Promise<SSHbarApi> {
     },
 
     ssh: {
-      open: async (hostId, cols, rows) => {
+      open: async (hostId, cols, rows, reuseSessionId) => {
         const host = hosts.get(hostId)
         if (!host) throw new Error('Host not found')
-        const id = crypto.randomUUID()
+        // reconnecting keeps the id, so the tab and its terminal carry on
+        if (reuseSessionId) sessions.get(reuseSessionId)?.close('Reconnecting')
+        const id = reuseSessionId ?? crypto.randomUUID()
         const s = new MobileSession(id, host, {
           getHost: (hid) => hosts.get(hid),
           knownHosts,
@@ -248,7 +250,9 @@ export async function createMobileApi(): Promise<SSHbarApi> {
       upload: notOnAndroid('The file manager'),
       cancelTransfer: async () => undefined,
       clearTransfers: async () => undefined,
-      onTransfer: (cb) => transferEvents.on(cb)
+      onTransfer: (cb) => transferEvents.on(cb),
+      edit: notOnAndroid('Editing remote files'),
+      onEdit: () => () => undefined
     },
 
     local: {
