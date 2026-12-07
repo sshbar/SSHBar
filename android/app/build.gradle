@@ -12,7 +12,8 @@ android {
         applicationId "com.nicuorlov.sshbar"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode vMajor * 1000000 + vMinor * 1000 + vPatch
+        // at least 1: test builds are versioned 0.0.0-dev, and Android rejects version code 0
+        versionCode Math.max(1, vMajor * 1000000 + vMinor * 1000 + vPatch)
         versionName appVersion
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
