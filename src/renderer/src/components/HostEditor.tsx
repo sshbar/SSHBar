@@ -108,16 +108,19 @@ export function HostEditor({ initial }: { initial: HostInput }) {
 
   const validate = (): string | null => {
     if (!h.hostname.trim()) return 'Hostname is required'
+    if (!Number.isInteger(h.port) || h.port < 1 || h.port > 65535) return 'Port must be between 1 and 65535'
     const a = h.auth
     if (a.method === 'password') {
       if (a.password.source === 'local' && !password && !has.password) return 'Enter the password to save on this device'
       if (a.password.source === 'protonpass' && !a.password.itemId) return 'Choose a Proton Pass login item'
     }
-    if (a.method === 'key' && !mobile) {
-      if (a.key.source === 'file' && !a.key.path.trim()) return 'Choose a private key file'
+    if (a.method === 'key') {
       if (a.key.source === 'local' && !keyText.trim() && !has.key) return 'Paste the private key to save on this device'
-      if (a.key.source === 'protonpass' && !a.key.itemId) return 'Choose a Proton Pass SSH key item'
-      if (a.passphrase.source === 'protonpass' && !a.passphrase.itemId) return 'Choose the Proton Pass item holding the passphrase'
+      if (!mobile) {
+        if (a.key.source === 'file' && !a.key.path.trim()) return 'Choose a private key file'
+        if (a.key.source === 'protonpass' && !a.key.itemId) return 'Choose a Proton Pass SSH key item'
+        if (a.passphrase.source === 'protonpass' && !a.passphrase.itemId) return 'Choose the Proton Pass item holding the passphrase'
+      }
     }
     if (a.method === 'agent' && a.agent === 'custom' && !a.agentSocket.trim()) return 'Enter the agent socket path'
     return null
@@ -134,6 +137,8 @@ export function HostEditor({ initial }: { initial: HostInput }) {
         .map((t) => t.trim())
         .filter(Boolean)
       const saved = await api.hosts.save({ ...h, tags })
+      // Keep the assigned id so retrying after a secret-storage error updates the same host instead of creating a duplicate.
+      if (!h.id) setH((p) => ({ ...p, id: saved.id }))
       const a = saved.auth
       const want: Record<SecretKind, boolean> = {
         password: a.method === 'password' && a.password.source === 'local',

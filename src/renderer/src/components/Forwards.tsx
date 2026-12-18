@@ -63,8 +63,10 @@ export function ForwardForm({
   const remoteExposed = f.type === 'remote' && !isLoopback(f.bindAddress)
 
   const submit = (): void => {
-    if (f.bindPort < 0 || f.bindPort > 65535) return setError('Listen port must be 0–65535 (0 = pick a free port)')
-    if (f.type !== 'dynamic' && (!f.destHost.trim() || !(f.destPort > 0 && f.destPort < 65536))) return setError('Enter the destination host and port')
+    if (!Number.isInteger(f.bindPort) || f.bindPort < 0 || f.bindPort > 65535) return setError('Listen port must be 0–65535 (0 = pick a free port)')
+    if (f.type !== 'dynamic' && (!f.destHost.trim() || !Number.isInteger(f.destPort) || f.destPort < 1 || f.destPort > 65535)) {
+      return setError('Enter the destination host and port')
+    }
     setError('')
     onAdd({ ...f, id: crypto.randomUUID(), destHost: f.destHost.trim(), bindAddress: f.bindAddress.trim() || '127.0.0.1' }, save)
     setF(blank(f.type))

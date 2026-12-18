@@ -57,7 +57,7 @@ export interface SshBridgePlugin {
   smbWrite(o: SmbTarget & { path: string; data: string }): Promise<void>
 
   /** TCP (or tunnel via viaId) + key exchange. Nothing is authenticated yet; the caller verifies the host key. */
-  sshOpen(o: { id: string; host: string; port: number; viaId?: string }): Promise<HostKeyInfo>
+  sshOpen(o: { id: string; host: string; port: number; viaId?: string; knownKeyTypes?: string[] }): Promise<HostKeyInfo>
   sshAuthPassword(o: { id: string; username: string; password: string }): Promise<AuthResult>
   sshAuthKey(o: { id: string; username: string; privateKey: string; passphrase?: string }): Promise<AuthResult>
   sshAuthKeyboard(o: { id: string; username: string }): Promise<AuthResult>

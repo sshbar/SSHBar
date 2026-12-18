@@ -41,7 +41,7 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   const streamEnd = listeners<[string, StreamEnd]>()
   const sessions = new Map<string, MobileSession>()
   const pending = new Map<string, { resolve: (r: PromptResponse) => void; sessionId?: string }>()
-  const decoder = new TextDecoder()
+  const execDecoders = new Map<string, TextDecoder>()
 
   const secretKey = (hostId: string, kind: SecretKind): string => `${hostId}:${kind}`
   const secret = async (hostId: string, kind: SecretKind): Promise<string | undefined> =>
@@ -64,9 +64,11 @@ export async function createMobileApi(): Promise<SSHbarApi> {
     }
   }
 
-  const emit = (ev: SessionEvent): void => {
+  const emitFor = (s: MobileSession) => (ev: SessionEvent): void => {
+    const isCurrent = sessions.get(ev.sessionId) === s
+    if (!isCurrent && ev.type !== 'closed') return
     sessionEvents.emit(ev)
-    if (ev.type === 'closed') {
+    if (ev.type === 'closed' && isCurrent) {
       sessions.delete(ev.sessionId)
       cancelPrompts(ev.sessionId)
     }
@@ -80,8 +82,23 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   // ----- native events -----
   void Native.addListener('data', (e) => sessions.get(e.id)?.onData(b64ToBytes(e.data)))
   void Native.addListener('closed', (e) => sessionByNative(e.id)?.onNativeClosed(e.id, e.reason))
-  void Native.addListener('execData', (e) => sessions.get(e.id)?.onExecData(e.execId, decoder.decode(b64ToBytes(e.data))))
-  void Native.addListener('execClosed', (e) => sessions.get(e.id)?.onExecClosed(e.execId))
+  void Native.addListener('execData', (e) => {
+    let dec = execDecoders.get(e.execId)
+    if (!dec) {
+      dec = new TextDecoder()
+      execDecoders.set(e.execId, dec)
+    }
+    sessions.get(e.id)?.onExecData(e.execId, dec.decode(b64ToBytes(e.data), { stream: true }))
+  })
+  void Native.addListener('execClosed', (e) => {
+    const dec = execDecoders.get(e.execId)
+    if (dec) {
+      const tail = dec.decode()
+      if (tail) sessions.get(e.id)?.onExecData(e.execId, tail)
+      execDecoders.delete(e.execId)
+    }
+    sessions.get(e.id)?.onExecClosed(e.execId)
+  })
   void Native.addListener('streamData', (e) => streamData.emit([e.streamId, b64ToBytes(e.data)]))
   void Native.addListener('streamEnd', (e) => streamEnd.emit([e.streamId, { exitCode: e.exitCode, error: e.error }]))
   void Native.addListener('kbdPrompt', (e) => {
@@ -143,7 +160,10 @@ export async function createMobileApi(): Promise<SSHbarApi> {
         key: !!(await secret(hostId, 'key')),
         passphrase: !!(await secret(hostId, 'passphrase'))
       }),
-      remove: async (hostId, kind) => Native.secureRemove({ key: secretKey(hostId, kind) })
+      remove: async (hostId, kind) => {
+        await Native.secureRemove({ key: secretKey(hostId, kind) })
+        fileSync.scheduleSync()
+      }
     },
 
     settings: {
@@ -175,10 +195,18 @@ export async function createMobileApi(): Promise<SSHbarApi> {
         picked.set(r.uri, r.name)
         return r.uri
       },
-      describePath: (path) =>
-        picked.get(path) ||
-        (path === settings.get().fileSync.path && settings.get().fileSync.pathLabel) ||
-        (isSmbPath(path) ? smbLabel(parseSmbPath(path)) : path),
+      describePath: (path) => {
+        const label = picked.get(path) || (path === settings.get().fileSync.path && settings.get().fileSync.pathLabel)
+        if (label) return label
+        if (isSmbPath(path)) {
+          try {
+            return smbLabel(parseSmbPath(path))
+          } catch {
+            return path
+          }
+        }
+        return path
+      },
       smb: {
         saved: () => smbSaved(),
         list: (login, dir) => smbList(login, dir),
@@ -205,20 +233,21 @@ export async function createMobileApi(): Promise<SSHbarApi> {
         // reconnecting keeps the id, so the tab and its terminal carry on
         if (reuseSessionId) sessions.get(reuseSessionId)?.close('Reconnecting')
         const id = reuseSessionId ?? crypto.randomUUID()
-        const s = new MobileSession(id, host, {
+        const s: MobileSession = new MobileSession(id, host, {
           getHost: (hid) => hosts.get(hid),
           knownHosts,
           secret,
           // saved on this phone only; the shared host settings (synced with computers) stay as they are
           remember: async (h, kind, value) => {
             await Native.secureSet({ key: secretKey(h.id, kind), value })
+            fileSync.scheduleSync()
           },
           saveUsername: async (h, username) => {
             const cur = hosts.get(h.id)
             if (cur && !cur.username) await hosts.save({ ...cur, username })
           },
           prompt,
-          emit,
+          emit: (ev) => emitFor(s)(ev),
           statsIntervalSec: () => settings.get().statsIntervalSec
         })
         sessions.set(id, s)

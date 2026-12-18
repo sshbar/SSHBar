@@ -36,13 +36,22 @@ export function encodePayload(p: SyncPayload): string {
 /** Far above any real host list. */
 const MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 
+function sanitizeTombstones(v: unknown): Record<string, number> {
+  const out: Record<string, number> = Object.create(null)
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out
+  for (const [k, at] of Object.entries(v)) {
+    if (typeof at === 'number' && Number.isFinite(at)) out[k] = at
+  }
+  return out
+}
+
 export function decodePayload(s: string | undefined): SyncPayload {
   if (!s) return { v: 1, at: 0, hosts: [], deleted: {}, snippets: [], snippetsDeleted: {} }
   // the note may sit in a shared vault: don't let a small gzip bomb expand without limit
   const json = s.startsWith('gz1:') ? gunzipSync(Buffer.from(s.slice(4), 'base64'), { maxOutputLength: MAX_PAYLOAD_BYTES }).toString('utf8') : s
   const raw = JSON.parse(json) as Partial<SyncPayload>
   const hosts: Host[] = []
-  for (const h of raw.hosts ?? []) {
+  for (const h of Array.isArray(raw?.hosts) ? raw.hosts : []) {
     try {
       hosts.push(sanitizeHost(h))
     } catch {
@@ -51,11 +60,11 @@ export function decodePayload(s: string | undefined): SyncPayload {
   }
   return {
     v: 1,
-    at: Number(raw.at) || 0,
+    at: Number.isFinite(Number(raw?.at)) ? Number(raw?.at) : 0,
     hosts,
-    deleted: raw.deleted && typeof raw.deleted === 'object' ? raw.deleted : {},
-    snippets: sanitizeSnippets(raw.snippets),
-    snippetsDeleted: raw.snippetsDeleted && typeof raw.snippetsDeleted === 'object' ? raw.snippetsDeleted : {}
+    deleted: sanitizeTombstones(raw?.deleted),
+    snippets: sanitizeSnippets(raw?.snippets),
+    snippetsDeleted: sanitizeTombstones(raw?.snippetsDeleted)
   }
 }
 

@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import type { Host, HostInput } from '../../shared/types'
-import { sanitizeHost } from '../../shared/hostModel'
+import { safeHostId, sanitizeHost } from '../../shared/hostModel'
 import { readJsonSync, writeJson } from './jsonFile'
 
 export { sanitizeHost, sanitizeForwards } from '../../shared/hostModel'
@@ -28,7 +28,11 @@ export class HostStore {
         /* drop corrupt entries */
       }
     }
-    this.data = { version: 1, hosts, deleted: raw.deleted ?? {} }
+    const deleted: Record<string, number> = Object.create(null)
+    if (raw.deleted && typeof raw.deleted === 'object' && !Array.isArray(raw.deleted)) {
+      for (const [k, v] of Object.entries(raw.deleted)) if (typeof v === 'number' && Number.isFinite(v)) deleted[k] = v
+    }
+    this.data = { version: 1, hosts, deleted }
   }
 
   list(): Host[] {
@@ -41,7 +45,7 @@ export class HostStore {
   }
 
   tombstones(): Record<string, number> {
-    return { ...this.data.deleted }
+    return Object.assign(Object.create(null), this.data.deleted)
   }
 
   onChange(cb: (hosts: Host[]) => void): () => void {
@@ -51,33 +55,31 @@ export class HostStore {
 
   async save(input: HostInput): Promise<Host> {
     const now = Date.now()
-    const existing = input.id ? this.data.hosts.find((h) => h.id === input.id) : undefined
+    const normId = typeof input.id === 'string' && input.id ? safeHostId(input.id) : undefined
+    const existing = normId ? this.data.hosts.find((h) => h.id === normId) : undefined
     const host = sanitizeHost({ ...input, createdAt: existing?.createdAt ?? now, updatedAt: now }, now)
-    if (existing) {
-      this.data.hosts = this.data.hosts.map((h) => (h.id === host.id ? host : h))
-    } else {
-      this.data.hosts.push(host)
-    }
-    delete this.data.deleted[host.id]
-    await this.persist()
+    const nextHosts = existing ? this.data.hosts.map((h) => (h.id === host.id ? host : h)) : [...this.data.hosts, host]
+    const nextDeleted = Object.assign(Object.create(null), this.data.deleted) as Record<string, number>
+    delete nextDeleted[host.id]
+    await this.commit({ version: 1, hosts: nextHosts, deleted: nextDeleted })
     return structuredClone(host)
   }
 
   async remove(id: string): Promise<void> {
-    this.data.hosts = this.data.hosts.filter((h) => h.id !== id)
-    this.data.deleted[id] = Date.now()
-    await this.persist()
+    const nextHosts = this.data.hosts.filter((h) => h.id !== id)
+    const nextDeleted = Object.assign(Object.create(null), this.data.deleted) as Record<string, number>
+    nextDeleted[id] = Date.now()
+    await this.commit({ version: 1, hosts: nextHosts, deleted: nextDeleted })
   }
 
   /** Replace all data (used by sync after merging). */
   async replaceAll(hosts: Host[], deleted: Record<string, number>): Promise<void> {
-    this.data.hosts = hosts
-    this.data.deleted = deleted
-    await this.persist()
+    await this.commit({ version: 1, hosts, deleted: Object.assign(Object.create(null), deleted) })
   }
 
-  private async persist(): Promise<void> {
-    await writeJson(this.file, this.data)
+  private async commit(next: HostsFile): Promise<void> {
+    await writeJson(this.file, next)
+    this.data = next
     const snapshot = this.list()
     for (const l of this.listeners) l(snapshot)
   }

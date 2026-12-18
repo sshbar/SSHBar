@@ -98,7 +98,7 @@ export function sanitizeHost(input: Partial<HostInput> & Partial<Host>, now = Da
     favorite: input.favorite === true,
     tags: Array.isArray(input.tags) ? input.tags.filter((t) => typeof t === 'string').map((t) => t.slice(0, 64)).slice(0, 32) : [],
     notes: str(input.notes, 10_000),
-    createdAt: typeof input.createdAt === 'number' ? input.createdAt : now,
-    updatedAt: typeof input.updatedAt === 'number' ? input.updatedAt : now
+    createdAt: typeof input.createdAt === 'number' && Number.isFinite(input.createdAt) ? input.createdAt : now,
+    updatedAt: typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : now
   }
 }

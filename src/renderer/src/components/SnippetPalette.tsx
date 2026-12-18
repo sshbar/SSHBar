@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CornerDownLeft, Play, Search } from 'lucide-react'
 import type { Snippet } from '../../../shared/types'
-import { api } from '../api'
 import { useStore } from '../store'
 import { terminalControls } from '../terminalBus'
 
@@ -11,7 +10,7 @@ export function runSnippet(sessionId: string, snippet: Snippet, execute: boolean
   if (!t) return
   // paste goes through the terminal (bracketed paste for multi-line), Enter then runs it
   t.paste(snippet.command.replace(/\r?\n$/, ''))
-  if (execute) api.ssh.write(sessionId, '\r')
+  if (execute) t.write('\r')
   t.focus()
 }
 

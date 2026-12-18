@@ -107,10 +107,12 @@ export function enableSoftKeyboardInput(container: HTMLElement, send: (d: string
   const textarea = (): HTMLTextAreaElement | null => container.querySelector(textareaSelector)
 
   const sync = (text: string): void => {
+    const prev = [...sent]
+    const next = [...text]
     let i = 0
-    while (i < sent.length && i < text.length && sent[i] === text[i]) i++
-    const remove = [...sent.slice(i)].length
-    const add = text.slice(i)
+    while (i < prev.length && i < next.length && prev[i] === next[i]) i++
+    const remove = prev.length - i
+    const add = next.slice(i).join('')
     if (remove) send('\x7f'.repeat(remove))
     if (add) send(add)
     sent = text

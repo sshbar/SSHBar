@@ -49,9 +49,11 @@ export class FileSync {
   private keyCache?: { salt: string; key: Buffer }
   private rekey?: { kdf: KdfParams; key: Buffer; password: string }
   private running?: Promise<SyncResult>
+  private queued?: Promise<SyncResult>
   private watcher?: FSWatcher
   private pollTimer?: NodeJS.Timeout
-  private debounce?: NodeJS.Timeout
+  private localDebounce?: NodeJS.Timeout
+  private remoteDebounce?: NodeJS.Timeout
   /** hash of the file content we last read or wrote (to ignore our own writes) */
   private lastSeen = ''
   /** true while remote changes are being written into the local stores */
@@ -111,7 +113,13 @@ export class FileSync {
     this.password = password
     this.keyCache = undefined
     const res = await this.sync()
-    if (!res.ok && !this.password) throw new Error(res.message) // wrong password: still locked
+    if (!res.ok) {
+      // Never persist or keep an unverified password when unlocking failed.
+      this.password = undefined
+      this.keyCache = undefined
+      this.emit()
+      throw new Error(res.message)
+    }
     const canRemember = remember && (await this.deps.secrets.backend()).available
     await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, rememberPassword: canRemember } })
     await this.rememberPassword(canRemember)
@@ -121,8 +129,14 @@ export class FileSync {
 
   async disable(): Promise<void> {
     this.stopWatching()
+    if (this.localDebounce) clearTimeout(this.localDebounce)
+    if (this.remoteDebounce) clearTimeout(this.remoteDebounce)
+    this.localDebounce = undefined
+    this.remoteDebounce = undefined
     this.password = undefined
     this.keyCache = undefined
+    this.rekey = undefined
+    this.stripPassSecrets = false
     await this.deps.secrets.remove(MASTER_PASSWORD_ID, 'password').catch(() => undefined)
     await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, enabled: false, lastError: '' } })
     this.emit()
@@ -156,12 +170,21 @@ export class FileSync {
   scheduleSync(delayMs = 2000): void {
     const s = this.deps.settings.get().fileSync
     if (!s.enabled || !this.password || this.applying) return
-    if (this.debounce) clearTimeout(this.debounce)
-    this.debounce = setTimeout(() => void this.sync(), delayMs)
+    if (this.localDebounce) clearTimeout(this.localDebounce)
+    this.localDebounce = setTimeout(() => {
+      this.localDebounce = undefined
+      void this.sync()
+    }, delayMs)
   }
 
   sync(): Promise<SyncResult> {
-    if (this.running) return this.running.then(() => this.sync())
+    if (this.running) {
+      this.queued ??= this.running.then(() => {
+        this.queued = undefined
+        return this.sync()
+      })
+      return this.queued
+    }
     this.running = this.doSync().finally(() => {
       this.running = undefined
       this.emit()
@@ -172,7 +195,10 @@ export class FileSync {
 
   dispose(): void {
     this.stopWatching()
-    if (this.debounce) clearTimeout(this.debounce)
+    if (this.localDebounce) clearTimeout(this.localDebounce)
+    if (this.remoteDebounce) clearTimeout(this.remoteDebounce)
+    this.localDebounce = undefined
+    this.remoteDebounce = undefined
   }
 
   // ---------------------------------------------------------------------------
@@ -202,6 +228,7 @@ export class FileSync {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
       }
       const rekey = this.rekey
+      const strip = this.stripPassSecrets
       this.applying = true
       let res
       try {
@@ -229,7 +256,7 @@ export class FileSync {
             },
             passSecrets: s.sharePassSecrets
               ? this.deps.passSecrets?.()
-              : this.stripPassSecrets
+              : strip
                 ? { collect: async () => null }
                 : undefined
           }
@@ -237,26 +264,31 @@ export class FileSync {
       } finally {
         this.applying = false
       }
+      if (!this.deps.settings.get().fileSync.enabled) {
+        return { ok: false, message: 'Sync file is not enabled', pulled: 0, pushed: 0, at }
+      }
       if (res.write !== undefined) await writeText(s.path, res.write)
-      this.stripPassSecrets = false
+      if (strip) this.stripPassSecrets = false
       this.lastSeen = sha(res.text)
       if (rekey) {
         this.password = rekey.password
         this.keyCache = { salt: rekey.kdf.salt, key: rekey.key }
+        if (this.rekey === rekey) this.rekey = undefined
       }
-      this.rekey = undefined
 
       await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, lastSyncAt: at, lastError: '' } })
       return { ok: true, message: `Synced ${res.hostCount} host${res.hostCount === 1 ? '' : 's'}`, pulled: res.pulled, pushed: res.pushed, at }
     } catch (e) {
-      this.rekey = undefined
+      if (this.rekey) this.rekey = undefined
       if (e instanceof WrongPasswordError) {
         // another device may have changed the master password: lock until it is entered again
         this.password = undefined
         this.keyCache = undefined
       }
       const message = (e as Error).message
-      await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, lastError: message } })
+      if (this.deps.settings.get().fileSync.enabled) {
+        await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, lastError: message } })
+      }
       return { ok: false, message, pulled: 0, pushed: 0, at }
     }
   }
@@ -288,8 +320,9 @@ export class FileSync {
   }
 
   private onMaybeChanged(delayMs: number): void {
-    if (this.debounce) clearTimeout(this.debounce)
-    this.debounce = setTimeout(async () => {
+    if (this.remoteDebounce) clearTimeout(this.remoteDebounce)
+    this.remoteDebounce = setTimeout(async () => {
+      this.remoteDebounce = undefined
       const s = this.deps.settings.get().fileSync
       if (!s.enabled || !this.password) return
       const text = await readSyncFile(s.path).catch(() => undefined)

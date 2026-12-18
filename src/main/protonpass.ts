@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { PPAgentStatus, PPItem, PPStatus, PPVault } from '../shared/types'
@@ -20,8 +20,26 @@ type Json = Record<string, unknown>
 
 const EXTRA_DIRS =
   process.platform === 'win32'
-    ? [join(process.env.LOCALAPPDATA ?? '', 'Programs', 'ProtonPass'), join(process.env.LOCALAPPDATA ?? '', 'Programs', 'pass-cli')]
+    ? process.env.LOCALAPPDATA
+      ? [join(process.env.LOCALAPPDATA, 'Programs', 'ProtonPass'), join(process.env.LOCALAPPDATA, 'Programs', 'pass-cli')]
+      : []
     : [join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', join(homedir(), 'bin'), '/usr/bin']
+
+/** Reject values that could be parsed as CLI flags or contain control characters. */
+function safeArg(v: string, label: string): string {
+  if (!v || v.startsWith('-') || /[\x00-\x1f]/.test(v)) throw new ProtonPassError(`Invalid ${label}`)
+  return v
+}
+
+function isExecutableFile(p: string): boolean {
+  try {
+    const st = statSync(p)
+    if (!st.isFile()) return false
+    return process.platform === 'win32' || (st.mode & 0o111) !== 0
+  } catch {
+    return false
+  }
+}
 
 /**
  * GUI apps (especially on macOS) don't inherit the shell's PATH, so look in the usual
@@ -29,12 +47,12 @@ const EXTRA_DIRS =
  */
 export function resolveCli(cmd: string): string {
   if (isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\')) return cmd
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : ['']
+  const exts = process.platform === 'win32' ? ['.exe', ''] : ['']
   const dirs = [...(process.env.PATH ?? '').split(delimiter), ...EXTRA_DIRS].filter(Boolean)
   for (const d of dirs) {
     for (const e of exts) {
       const p = join(d, cmd + e)
-      if (existsSync(p)) return p
+      if (isExecutableFile(p)) return p
     }
   }
   return cmd
@@ -111,7 +129,7 @@ export class ProtonPass {
           if (err) {
             const e = err as NodeJS.ErrnoException
             if (e.code === 'ENOENT') return reject(new ProtonPassError(`Proton Pass CLI not found ("${this.cliCommand()}")`))
-            const msg = (stderr || stdout || e.message).toString().trim().split('\n').slice(-3).join(' ')
+            const msg = (stderr || e.message).toString().trim().split('\n').slice(-3).join(' ')
             return reject(new ProtonPassError(msg || 'pass-cli failed'))
           }
           resolve(stdout.toString())
@@ -157,14 +175,16 @@ export class ProtonPass {
   }
 
   async items(shareId: string, type?: 'login' | 'ssh-key' | 'note', fresh = false): Promise<PPItem[]> {
-    const key = `${shareId}|${type ?? ''}`
+    const sid = safeArg(shareId, 'share id')
+    if (type !== undefined && type !== 'login' && type !== 'ssh-key' && type !== 'note') throw new ProtonPassError('Invalid item type')
+    const key = `${sid}|${type ?? ''}`
     const cached = this.itemCache.get(key)
     if (!fresh && cached && Date.now() - cached.at < 60_000) return cached.items
-    const args = ['item', 'list', '--share-id', shareId, '--filter-state', 'active']
+    const args = ['item', 'list', '--share-id', sid, '--filter-state', 'active']
     if (type) args.push('--filter-type', type)
     const data = await this.json(args)
     const items = ((data.items as Json[]) ?? [])
-      .map((i) => ({ id: asString(i.id), shareId: asString(i.share_id) || shareId, title: asString(i.title), type: asString(i.item_type) }))
+      .map((i) => ({ id: asString(i.id), shareId: asString(i.share_id) || sid, title: asString(i.title), type: asString(i.item_type) }))
       .filter((i) => i.id)
       .sort((a, b) => a.title.localeCompare(b.title))
     this.itemCache.set(key, { at: Date.now(), items })
@@ -172,7 +192,7 @@ export class ProtonPass {
   }
 
   async view(shareId: string, itemId: string): Promise<Json> {
-    return this.json(['item', 'view', '--share-id', shareId, '--item-id', itemId])
+    return this.json(['item', 'view', '--share-id', safeArg(shareId, 'share id'), '--item-id', safeArg(itemId, 'item id')])
   }
 
   async password(shareId: string, itemId: string): Promise<string> {
@@ -196,15 +216,16 @@ export class ProtonPass {
   }
 
   async agentStart(socketPath: string, shareId?: string): Promise<PPAgentStatus> {
-    const args = ['ssh-agent', 'daemon', 'start', '--socket-path', socketPath]
-    if (shareId) args.push('--share-id', shareId)
+    const sock = safeArg(socketPath, 'socket path')
+    const args = ['ssh-agent', 'daemon', 'start', '--socket-path', sock]
+    if (shareId) args.push('--share-id', safeArg(shareId, 'share id'))
     await this.run(args, { timeoutMs: 20_000 })
     // the daemon needs a moment to create its socket
     for (let i = 0; i < 20; i++) {
-      if (process.platform === 'win32' || existsSync(socketPath)) break
+      if (process.platform === 'win32' || existsSync(sock)) break
       await new Promise((r) => setTimeout(r, 150))
     }
-    return this.agentStatus(socketPath)
+    return this.agentStatus(sock)
   }
 
   async agentStop(socketPath: string): Promise<PPAgentStatus> {
@@ -220,8 +241,9 @@ export class ProtonPass {
   }
 
   async createNote(shareId: string, title: string, note: string): Promise<string> {
-    await this.run(['item', 'create', 'note', '--share-id', shareId, '--title', title, '--note', note])
-    const id = await this.findNote(shareId, title)
+    const sid = safeArg(shareId, 'share id')
+    await this.run(['item', 'create', 'note', '--share-id', sid, '--title', safeArg(title, 'title'), '--note', note])
+    const id = await this.findNote(sid, title)
     if (!id) throw new ProtonPassError('Created the sync note but could not find it again')
     return id
   }
@@ -235,6 +257,15 @@ export class ProtonPass {
   }
 
   async writeField(shareId: string, itemId: string, field: string, value: string): Promise<void> {
-    await this.run(['item', 'update', '--share-id', shareId, '--item-id', itemId, '--field', `${field}=${value}`])
+    await this.run([
+      'item',
+      'update',
+      '--share-id',
+      safeArg(shareId, 'share id'),
+      '--item-id',
+      safeArg(itemId, 'item id'),
+      '--field',
+      `${safeArg(field, 'field name')}=${value}`
+    ])
   }
 }

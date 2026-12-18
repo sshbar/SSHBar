@@ -1,6 +1,6 @@
 // Persistent stores for the Android app (JSON files in the app's private storage).
 import type { Host, HostInput, KnownHostEntry, Settings, Snippet, SnippetInput } from '../shared/types'
-import { sanitizeHost } from '../shared/hostModel'
+import { safeHostId, sanitizeHost } from '../shared/hostModel'
 import { sanitizeSnippet } from '../shared/snippetModel'
 import { sanitizeSettings } from '../shared/settingsModel'
 import { Native } from './native'
@@ -8,10 +8,22 @@ import { Native } from './native'
 async function load<T>(name: string, fallback: T): Promise<T> {
   try {
     const { data } = await Native.readText({ name })
-    return data ? (JSON.parse(data) as T) : fallback
+    if (!data) return fallback
+    const parsed = JSON.parse(data) as unknown
+    if (parsed === null || (typeof fallback === 'object' && fallback !== null && (typeof parsed !== 'object' || Array.isArray(parsed) !== Array.isArray(fallback)))) {
+      return fallback
+    }
+    return parsed as T
   } catch {
     return fallback
   }
+}
+
+function cleanTombstones(v: unknown): Record<string, number> {
+  const out: Record<string, number> = Object.create(null)
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out
+  for (const [k, at] of Object.entries(v)) if (typeof at === 'number' && Number.isFinite(at)) out[k] = at
+  return out
 }
 
 function save(name: string, data: unknown): Promise<void> {
@@ -33,20 +45,20 @@ class Emitter<T> {
 
 export class MobileHosts {
   private hosts: Host[] = []
-  private deleted: Record<string, number> = {}
+  private deleted: Record<string, number> = Object.create(null)
   readonly changed = new Emitter<Host[]>()
 
   async init(): Promise<void> {
     const raw = await load<{ hosts?: Host[]; deleted?: Record<string, number> }>('hosts.json', {})
     this.hosts = []
-    for (const h of raw.hosts ?? []) {
+    for (const h of Array.isArray(raw.hosts) ? raw.hosts : []) {
       try {
         this.hosts.push(sanitizeHost(h))
       } catch {
         /* skip */
       }
     }
-    this.deleted = raw.deleted ?? {}
+    this.deleted = cleanTombstones(raw.deleted)
   }
 
   list(): Host[] {
@@ -57,12 +69,13 @@ export class MobileHosts {
     return h ? structuredClone(h) : undefined
   }
   tombstones(): Record<string, number> {
-    return { ...this.deleted }
+    return Object.assign(Object.create(null), this.deleted)
   }
 
   async save(input: HostInput): Promise<Host> {
     const now = Date.now()
-    const existing = input.id ? this.hosts.find((h) => h.id === input.id) : undefined
+    const normId = typeof input.id === 'string' && input.id ? safeHostId(input.id) : undefined
+    const existing = normId ? this.hosts.find((h) => h.id === normId) : undefined
     const host = sanitizeHost({ ...input, createdAt: existing?.createdAt ?? now, updatedAt: now }, now)
     this.hosts = existing ? this.hosts.map((h) => (h.id === host.id ? host : h)) : [...this.hosts, host]
     delete this.deleted[host.id]
@@ -78,7 +91,7 @@ export class MobileHosts {
 
   async replaceAll(hosts: Host[], deleted: Record<string, number>): Promise<void> {
     this.hosts = hosts
-    this.deleted = deleted
+    this.deleted = Object.assign(Object.create(null), deleted)
     await this.persist()
   }
 
@@ -90,30 +103,31 @@ export class MobileHosts {
 
 export class MobileSnippets {
   private items: Snippet[] = []
-  private deleted: Record<string, number> = {}
+  private deleted: Record<string, number> = Object.create(null)
   readonly changed = new Emitter<Snippet[]>()
 
   async init(): Promise<void> {
     const raw = await load<{ snippets?: Snippet[]; deleted?: Record<string, number> }>('snippets.json', {})
     this.items = []
-    for (const s of raw.snippets ?? []) {
+    for (const s of Array.isArray(raw.snippets) ? raw.snippets : []) {
       try {
         this.items.push(sanitizeSnippet(s))
       } catch {
         /* skip */
       }
     }
-    this.deleted = raw.deleted ?? {}
+    this.deleted = cleanTombstones(raw.deleted)
   }
   list(): Snippet[] {
     return structuredClone(this.items)
   }
   tombstones(): Record<string, number> {
-    return { ...this.deleted }
+    return Object.assign(Object.create(null), this.deleted)
   }
   async save(input: SnippetInput): Promise<Snippet> {
     const now = Date.now()
-    const existing = input.id ? this.items.find((s) => s.id === input.id) : undefined
+    const normId = typeof input.id === 'string' && input.id ? safeHostId(input.id) : undefined
+    const existing = normId ? this.items.find((s) => s.id === normId) : undefined
     const snip = sanitizeSnippet({ ...input, createdAt: existing?.createdAt ?? now, updatedAt: now }, now)
     this.items = existing ? this.items.map((s) => (s.id === snip.id ? snip : s)) : [...this.items, snip]
     delete this.deleted[snip.id]
@@ -127,7 +141,7 @@ export class MobileSnippets {
   }
   async replaceAll(items: Snippet[], deleted: Record<string, number>): Promise<void> {
     this.items = items
-    this.deleted = deleted
+    this.deleted = Object.assign(Object.create(null), deleted)
     await this.persist()
   }
   private async persist(): Promise<void> {
@@ -159,23 +173,41 @@ export class MobileSettings {
 }
 
 export function hostKeyName(host: string, port: number): string {
-  return port === 22 ? host : `[${host}]:${port}`
+  const h = host.toLowerCase()
+  return port === 22 ? h : `[${h}]:${port}`
 }
 
 /** Trust-on-first-use host keys (same semantics as the desktop store, without ~/.ssh/known_hosts). */
 type KnownMap = Record<string, { keyType: string; key: string; fingerprint: string; addedAt: number }[]>
 
 export class MobileKnownHosts {
-  private hosts: KnownMap = {}
+  private hosts: KnownMap = Object.create(null)
 
   async init(): Promise<void> {
-    this.hosts = (await load<{ hosts?: KnownMap }>('known_hosts.json', {})).hosts ?? {}
+    const raw = (await load<{ hosts?: KnownMap }>('known_hosts.json', {})).hosts
+    const map: KnownMap = Object.create(null)
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        if (!Array.isArray(v)) continue
+        const key = k.toLowerCase()
+        map[key] = [...(map[key] ?? []), ...v]
+      }
+    }
+    this.hosts = map
+  }
+
+  knownKeyTypes(host: string, port: number): string[] {
+    const types: string[] = []
+    for (const e of this.hosts[hostKeyName(host, port)] ?? []) {
+      if (!types.includes(e.keyType)) types.push(e.keyType)
+    }
+    return types
   }
 
   check(host: string, port: number, keyType: string, key: string): { state: 'trusted' } | { state: 'unknown' } | { state: 'changed'; known: string[] } {
-    const same = (this.hosts[hostKeyName(host, port)] ?? []).filter((e) => e.keyType === keyType)
-    if (same.some((e) => e.key === key)) return { state: 'trusted' }
-    if (same.length) return { state: 'changed', known: same.map((e) => e.fingerprint) }
+    const entries = this.hosts[hostKeyName(host, port)] ?? []
+    if (entries.some((e) => e.keyType === keyType && e.key === key)) return { state: 'trusted' }
+    if (entries.length) return { state: 'changed', known: entries.map((e) => e.fingerprint) }
     return { state: 'unknown' }
   }
 
@@ -192,7 +224,7 @@ export class MobileKnownHosts {
   }
 
   async remove(hostKey: string): Promise<void> {
-    delete this.hosts[hostKey]
+    delete this.hosts[hostKey.toLowerCase()]
     await save('known_hosts.json', { version: 1, hosts: this.hosts })
   }
 }

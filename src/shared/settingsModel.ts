@@ -6,28 +6,29 @@ function clampInt(v: unknown, min: number, max: number, fallback: number): numbe
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
 }
 
-export function sanitizeSettings(raw: Partial<Settings>): Settings {
+export function sanitizeSettings(raw: Partial<Settings> | null | undefined): Settings {
   const d = DEFAULT_SETTINGS
-  const sync = { ...d.sync, ...(raw.sync ?? {}) }
-  const fs = { ...d.fileSync, ...(raw.fileSync ?? {}) }
+  const r = raw && typeof raw === 'object' ? raw : {}
+  const sync = { ...d.sync, ...(r.sync && typeof r.sync === 'object' ? r.sync : {}) }
+  const fs = { ...d.fileSync, ...(r.fileSync && typeof r.fileSync === 'object' ? r.fileSync : {}) }
   return {
-    protonPassCli: typeof raw.protonPassCli === 'string' && raw.protonPassCli.trim() ? raw.protonPassCli.trim() : d.protonPassCli,
-    protonPassAgentSocket: typeof raw.protonPassAgentSocket === 'string' ? raw.protonPassAgentSocket.trim() : d.protonPassAgentSocket,
-    terminalFontSize: clampInt(raw.terminalFontSize, 8, 32, d.terminalFontSize),
+    protonPassCli: typeof r.protonPassCli === 'string' && r.protonPassCli.trim() ? r.protonPassCli.trim() : d.protonPassCli,
+    protonPassAgentSocket: typeof r.protonPassAgentSocket === 'string' ? r.protonPassAgentSocket.trim() : d.protonPassAgentSocket,
+    terminalFontSize: clampInt(r.terminalFontSize, 8, 32, d.terminalFontSize),
     terminalFontFamily:
-      typeof raw.terminalFontFamily === 'string' && raw.terminalFontFamily.trim() ? raw.terminalFontFamily : d.terminalFontFamily,
-    terminalScrollback: clampInt(raw.terminalScrollback, 500, 200_000, d.terminalScrollback),
-    terminalCursorStyle: ['block', 'bar', 'underline'].includes(raw.terminalCursorStyle as string)
-      ? (raw.terminalCursorStyle as Settings['terminalCursorStyle'])
+      typeof r.terminalFontFamily === 'string' && r.terminalFontFamily.trim() ? r.terminalFontFamily : d.terminalFontFamily,
+    terminalScrollback: clampInt(r.terminalScrollback, 500, 200_000, d.terminalScrollback),
+    terminalCursorStyle: ['block', 'bar', 'underline'].includes(r.terminalCursorStyle as string)
+      ? (r.terminalCursorStyle as Settings['terminalCursorStyle'])
       : d.terminalCursorStyle,
-    terminalRightClick: raw.terminalRightClick === 'copyPaste' ? 'copyPaste' : 'menu',
-    statsIntervalSec: clampInt(raw.statsIntervalSec, 1, 60, d.statsIntervalSec),
-    snippetSuggestions: raw.snippetSuggestions !== false,
-    autoReconnect: raw.autoReconnect !== false,
-    confirmClose: raw.confirmClose !== false,
-    editorCommand: typeof raw.editorCommand === 'string' ? raw.editorCommand.trim().slice(0, 1000) : '',
-    checkForUpdates: raw.checkForUpdates !== false,
-    skippedUpdate: typeof raw.skippedUpdate === 'string' ? raw.skippedUpdate.slice(0, 64) : '',
+    terminalRightClick: r.terminalRightClick === 'copyPaste' ? 'copyPaste' : 'menu',
+    statsIntervalSec: clampInt(r.statsIntervalSec, 1, 60, d.statsIntervalSec),
+    snippetSuggestions: r.snippetSuggestions !== false,
+    autoReconnect: r.autoReconnect !== false,
+    confirmClose: r.confirmClose !== false,
+    editorCommand: typeof r.editorCommand === 'string' ? r.editorCommand.trim().slice(0, 1000) : '',
+    checkForUpdates: r.checkForUpdates !== false,
+    skippedUpdate: typeof r.skippedUpdate === 'string' ? r.skippedUpdate.slice(0, 64) : '',
     sync: {
       enabled: Boolean(sync.enabled),
       shareId: String(sync.shareId ?? ''),

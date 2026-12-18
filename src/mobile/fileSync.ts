@@ -6,6 +6,7 @@ import {
   VAULT_FORMAT,
   WrongPasswordError,
   aadString,
+  checkKdf,
   fromB64,
   newKdf,
   normalizePayload,
@@ -66,6 +67,7 @@ export class MobileFileSync {
   private keyCache?: { salt: string; key: CryptoKey }
   private rekey?: { kdf: KdfParams; key: CryptoKey; password: string }
   private running?: Promise<SyncResult>
+  private queued?: Promise<SyncResult>
   private debounce?: ReturnType<typeof setTimeout>
   private poll?: ReturnType<typeof setInterval>
   private lastText = ''
@@ -110,6 +112,7 @@ export class MobileFileSync {
     if (text !== undefined) {
       // never overwrite an existing file: it must open with this password and is then merged
       const env = parseEnvelope(text)
+      checkKdf(env.kdf)
       const key = await deriveKey(opts.password, env.kdf)
       await decryptVault(env, key)
       this.keyCache = { salt: env.kdf.salt, key }
@@ -129,7 +132,12 @@ export class MobileFileSync {
     this.password = password
     this.keyCache = undefined
     const res = await this.sync()
-    if (!res.ok && !this.password) throw new Error(res.message)
+    if (!res.ok) {
+      this.password = undefined
+      this.keyCache = undefined
+      this.emit()
+      throw new Error(res.message)
+    }
     await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, rememberPassword: remember } })
     await this.rememberPassword(remember)
     this.emit()
@@ -137,8 +145,11 @@ export class MobileFileSync {
   }
 
   async disable(): Promise<void> {
+    if (this.debounce) clearTimeout(this.debounce)
+    this.debounce = undefined
     this.password = undefined
     this.keyCache = undefined
+    this.rekey = undefined
     await Native.secureRemove({ key: MASTER_KEY })
     await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, enabled: false, lastError: '' } })
     this.emit()
@@ -166,7 +177,13 @@ export class MobileFileSync {
   }
 
   sync(): Promise<SyncResult> {
-    if (this.running) return this.running.then(() => this.sync())
+    if (this.running) {
+      this.queued ??= this.running.then(() => {
+        this.queued = undefined
+        return this.sync()
+      })
+      return this.queued
+    }
     this.running = this.doSync().finally(() => {
       this.running = undefined
       this.emit()
@@ -201,7 +218,13 @@ export class MobileFileSync {
 
   /** Store Proton Pass copies from the file in the Keystore-backed storage ("pp:share:item:kind"). */
   private async applyPassSecrets(map: Record<string, PassSecret>): Promise<void> {
-    const prev = JSON.parse((await Native.readText({ name: PASS_REFS_FILE })).data ?? '[]') as string[]
+    let prev: string[] = []
+    try {
+      const parsed = JSON.parse((await Native.readText({ name: PASS_REFS_FILE })).data || '[]') as unknown
+      if (Array.isArray(parsed)) prev = parsed.filter((x): x is string => typeof x === 'string')
+    } catch {
+      prev = []
+    }
     for (const ref of prev) {
       if (map[ref]) continue
       for (const k of KINDS) await Native.secureRemove({ key: secretKey(`pp:${ref}`, k) })
@@ -264,23 +287,28 @@ export class MobileFileSync {
       } finally {
         this.applying = false
       }
+      if (!this.deps.settings.get().fileSync.enabled) {
+        return { ok: false, message: 'Sync file is not enabled', pulled: 0, pushed: 0, at }
+      }
       if (res.write !== undefined) await this.write(s.path, res.write)
       this.lastText = res.text
       if (rekey) {
         this.password = rekey.password
         this.keyCache = { salt: rekey.kdf.salt, key: rekey.key }
+        if (this.rekey === rekey) this.rekey = undefined
       }
-      this.rekey = undefined
       await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, lastSyncAt: at, lastError: '' } })
       return { ok: true, message: `Synced ${res.hostCount} host${res.hostCount === 1 ? '' : 's'}`, pulled: res.pulled, pushed: res.pushed, at }
     } catch (e) {
-      this.rekey = undefined
+      if (this.rekey === rekey) this.rekey = undefined
       if (e instanceof WrongPasswordError) {
         this.password = undefined
         this.keyCache = undefined
       }
       const message = (e as Error).message
-      await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, lastError: message } })
+      if (this.deps.settings.get().fileSync.enabled) {
+        await this.deps.settings.update({ fileSync: { ...this.deps.settings.get().fileSync, lastError: message } })
+      }
       return { ok: false, message, pulled: 0, pushed: 0, at }
     }
   }

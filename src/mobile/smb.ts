@@ -1,7 +1,7 @@
 // The sync file on a NAS (SMB share): the share password lives in Keystore-backed storage, the file is
 // reached through the native module (smbj). The sync path itself (smb://user@host/share/…) has no secret.
 import type { SmbEntry, SmbLogin, SmbSaved } from '../shared/types'
-import { cleanSmbDir, formatSmbPath, parentSmb, parseSmbPath, smbSecretKey, type SmbLocation } from '../shared/smbPath'
+import { SMB_PORT, cleanSmbDir, formatSmbPath, parentSmb, parseSmbPath, smbSecretKey, type SmbLocation } from '../shared/smbPath'
 import { Native, type SmbTarget } from './native'
 
 const SAVED_FILE = 'smb-login.json'
@@ -35,10 +35,11 @@ export async function smbList(login: SmbLogin, dir: string): Promise<SmbEntry[]>
 export async function smbChoose(login: SmbLogin, filePath: string): Promise<string> {
   const path = cleanSmbDir(filePath)
   if (!path) throw new Error('Choose a file')
-  if (login.password) await Native.secureSet({ key: smbSecretKey(login), value: login.password })
-  const saved = { host: login.host, port: login.port, share: login.share, username: login.username, dir: parentSmb(path) }
+  const norm = { ...login, port: login.port || SMB_PORT }
+  if (norm.password) await Native.secureSet({ key: smbSecretKey(norm), value: norm.password })
+  const saved = { host: norm.host, port: norm.port, share: norm.share, username: norm.username, dir: parentSmb(path) }
   await Native.writeText({ name: SAVED_FILE, data: JSON.stringify(saved) })
-  return formatSmbPath({ ...login, path })
+  return formatSmbPath({ ...norm, path })
 }
 
 async function targetFor(syncPath: string): Promise<SmbTarget & { path: string }> {

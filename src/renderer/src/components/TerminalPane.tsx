@@ -37,6 +37,11 @@ const THEME: ITheme = {
   brightWhite: '#e7ecf7'
 }
 
+/** Strip bracketed-paste delimiters so untrusted clipboard text cannot escape bracketed paste mode. */
+function sanitizePaste(text: string): string {
+  return text.replace(/\x1b\[20[01]~/g, '')
+}
+
 export function TerminalPane({ sessionId, visible }: { sessionId: string; visible: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
@@ -93,7 +98,8 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
     termRef.current = term
     fitRef.current = fit
     const unregister = registerTerminalControls(sessionId, {
-      paste: (text) => term.paste(text),
+      paste: (text) => term.paste(sanitizePaste(text)),
+      write: (data) => writeRef.current(data),
       focus: () => term.focus(),
       size: () => ({ cols: term.cols, rows: term.rows })
     })
@@ -182,7 +188,7 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
       }
       if (paste) {
         e.preventDefault()
-        void api.clipboard.read().then((t) => t && term.paste(t))
+        void api.clipboard.read().then((t) => t && termRef.current === term && term.paste(sanitizePaste(t)))
         return false
       }
       // Find: Ctrl+Shift+F (Cmd+F on macOS)
@@ -213,7 +219,7 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
           void api.clipboard.write(sel)
           term.clearSelection()
         } else {
-          void api.clipboard.read().then((t) => t && term.paste(t))
+          void api.clipboard.read().then((t) => t && termRef.current === term && term.paste(sanitizePaste(t)))
         }
         return
       }
@@ -222,6 +228,7 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
     const mod = isMac ? 'Cmd' : 'Ctrl+Shift'
     const showTerminalMenu = async (sel: string): Promise<void> => {
       const clip = await api.clipboard.read().catch(() => '')
+      if (termRef.current !== term) return
       const choice = await api.ui.contextMenu([
         { id: 'copy', label: 'Copy', accelerator: `${mod}+C`, enabled: !!sel },
         { id: 'paste', label: 'Paste', accelerator: `${mod}+V`, enabled: !!clip },
@@ -232,8 +239,9 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
         { type: 'separator' },
         { id: 'clear', label: 'Clear scrollback' }
       ])
+      if (termRef.current !== term) return
       if (choice === 'copy') void api.clipboard.write(sel)
-      else if (choice === 'paste') term.paste(clip)
+      else if (choice === 'paste') term.paste(sanitizePaste(clip))
       else if (choice === 'selectAll') term.selectAll()
       else if (choice === 'clear') term.clear()
       else if (choice === 'find') {
@@ -404,7 +412,7 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
             setModState({ ...mods.current })
           }}
           onKey={(seq) => sendRef.current(seq)}
-          onPaste={() => void api.clipboard.read().then((t) => t && termRef.current?.paste(t))}
+          onPaste={() => void api.clipboard.read().then((t) => t && termRef.current?.paste(sanitizePaste(t)))}
           onFind={() => setSearch((s) => ({ ...s, open: !s.open }))}
         />
       )}

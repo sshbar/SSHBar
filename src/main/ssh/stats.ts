@@ -7,7 +7,8 @@ import type { DiskStat, HostStats } from '../../shared/types'
  */
 
 export function statsCommand(intervalSec: number): string {
-  const n = Math.max(1, Math.min(60, Math.round(intervalSec)))
+  const raw = Number.isFinite(intervalSec) ? intervalSec : 3
+  const n = Math.max(1, Math.min(60, Math.round(raw)))
   // Must not contain single quotes: it is wrapped in sh -c '...' so it works from bash, zsh and fish.
   // One line, every statement ending in its own ";" (none after "do"/"then"): the server shows this
   // command in htop and ps, where line breaks came out as boxes ("echo @@info�uname -srm…").
@@ -96,7 +97,7 @@ export function parseSample(block: string): RawSample {
 
   const mem = sec.get('mem')
   if (mem) {
-    sample.mem = {}
+    sample.mem = Object.create(null) as Record<string, number>
     for (const l of mem) {
       const m = /^(\w+):\s+(\d+)/.exec(l)
       if (m) sample.mem[m[1]] = Number(m[2]) * 1024
@@ -105,7 +106,7 @@ export function parseSample(block: string): RawSample {
 
   const net = sec.get('net')
   if (net) {
-    sample.net = {}
+    sample.net = Object.create(null) as Record<string, { rx: number; tx: number }>
     for (const l of net) {
       const m = /^\s*([^:\s]+):\s*(.*)$/.exec(l)
       if (!m) continue
@@ -140,7 +141,8 @@ export function parseSample(block: string): RawSample {
       seen.add(fs)
       const t = Number(total) * 1024
       if (!(t > 0)) continue
-      sample.disks.push({ filesystem: fs, mount, totalBytes: t, usedBytes: Number(used) * 1024 })
+      const u = Number(used) * 1024
+      sample.disks.push({ filesystem: fs, mount, totalBytes: t, usedBytes: Number.isFinite(u) ? Math.max(0, u) : 0 })
     }
     sample.disks.sort((a, b) => (a.mount === '/' ? -1 : b.mount === '/' ? 1 : b.totalBytes - a.totalBytes))
   }
@@ -217,10 +219,10 @@ export class StatsParser {
   push(chunk: string, emit: (s: HostStats) => void): void {
     this.buf += chunk
     if (this.buf.length > 1_000_000) this.buf = this.buf.slice(-200_000)
-    let idx: number
-    while ((idx = this.buf.indexOf('@@end\n')) !== -1) {
-      const block = this.buf.slice(0, idx)
-      this.buf = this.buf.slice(idx + '@@end\n'.length)
+    let m: RegExpExecArray | null
+    while ((m = /@@end\r?\n/.exec(this.buf)) !== null) {
+      const block = this.buf.slice(0, m.index)
+      this.buf = this.buf.slice(m.index + m[0].length)
       const cur = parseSample(block)
       if (cur.info) this.info = cur.info
       const now = Date.now()

@@ -38,8 +38,8 @@ describe('known hosts', () => {
     expect(checkAgainstKnownHostsText(text, 'srv.example', 'ssh-ed25519', key.toString('base64')).state).toBe('trusted')
     expect(checkAgainstKnownHostsText(text, 'srv.example', 'ssh-ed25519', other.toString('base64')).state).toBe('changed')
     expect(checkAgainstKnownHostsText(text, 'new.example', 'ssh-ed25519', key.toString('base64')).state).toBe('unknown')
-    // a different key type for the same host is not a "change"
-    expect(checkAgainstKnownHostsText(text, 'srv.example', 'ssh-rsa', 'xyz').state).toBe('unknown')
+    // a different key type for an already-known host is treated as a key change (prevents MITM algorithm substitution)
+    expect(checkAgainstKnownHostsText(text, 'srv.example', 'ssh-rsa', 'xyz').state).toBe('changed')
   })
 
   it('trust-on-first-use store, combined with the system file', async () => {

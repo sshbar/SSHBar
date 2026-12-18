@@ -19,8 +19,9 @@ export function sanitizeStreamTarget(v: unknown): StreamTarget {
     return { kind: 'exec', command: t.command }
   }
   if (t.kind === 'tcp' && typeof t.host === 'string' && /^[A-Za-z0-9._:%\-[\]]{1,253}$/.test(t.host)) {
+    const host = t.host.replace(/^\[|\]$/g, '')
     const port = Number(t.port)
-    if (Number.isInteger(port) && port >= 1 && port <= 65535) return { kind: 'tcp', host: t.host.replace(/^\[|\]$/g, ''), port }
+    if (host.length > 0 && !/[\[\]]/.test(host) && Number.isInteger(port) && port >= 1 && port <= 65535) return { kind: 'tcp', host, port }
   }
   throw new Error('Invalid stream target')
 }
@@ -142,7 +143,7 @@ export function namedKeysym(key: string): number | undefined {
     ArrowRight: KEYSYM.Right,
     ArrowDown: KEYSYM.Down
   }
-  return map[key]
+  return Object.hasOwn(map, key) ? map[key] : undefined
 }
 
 // US layout positions of the printable ASCII characters, so a VNC server that takes scancodes

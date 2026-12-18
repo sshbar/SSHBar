@@ -29,15 +29,18 @@ export function ProtonPassPicker({
   const [q, setQ] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [retrySeq, setRetrySeq] = useState(0)
 
   const loadVaults = async (): Promise<void> => {
     setLoading(true)
     setError('')
+    vaultCache = null
     try {
       const v = await api.protonPass.vaults()
       vaultCache = v
       setVaults(v)
       if (!shareId && v[0]) setShareId(v[0].shareId)
+      setRetrySeq((n) => n + 1)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -62,7 +65,7 @@ export function ProtonPassPicker({
     return () => {
       cancelled = true
     }
-  }, [open, shareId, type])
+  }, [open, shareId, type, retrySeq])
 
   const filtered = useMemo(() => {
     const n = q.trim().toLowerCase()

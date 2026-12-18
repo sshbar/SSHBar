@@ -62,12 +62,14 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -91,17 +93,36 @@ public class SshBridgePlugin extends Plugin {
 
     private static final String KEY_ALIAS = "sshbar-secrets";
     private static final String PREFS = "sshbar-secure";
+    private static final int MAX_SYNC_FILE_BYTES = 32 * 1024 * 1024;
+    private static final long MAX_SCRYPT_MEM_BYTES = 256L * 1024 * 1024;
 
     private final ExecutorService pool = Executors.newCachedThreadPool();
+    /** Serializes memory-heavy scrypt derivations so concurrent calls don't OOM the heap. */
+    private final ExecutorService scryptPool = Executors.newSingleThreadExecutor();
     private final Map<String, Conn> conns = new ConcurrentHashMap<>();
-    private final Map<String, CompletableFuture<String>> kbdAnswers = new ConcurrentHashMap<>();
+    /** In-flight sshOpen connections, so sshClose can abort them before they finish connecting. */
+    private final Map<String, SSHClient> openingConns = new ConcurrentHashMap<>();
+    private final Set<String> cancelledOpens = ConcurrentHashMap.newKeySet();
+    private final Map<String, KbdPending> kbdAnswers = new ConcurrentHashMap<>();
     /** Raw byte streams (remote desktop): a command's stdin/stdout or a direct-tcpip channel. */
     private final Map<String, Stream> streams = new ConcurrentHashMap<>();
+    private final Set<String> openingStreams = ConcurrentHashMap.newKeySet();
+
+    private static final class KbdPending {
+        final String connId;
+        final CompletableFuture<String> future;
+
+        KbdPending(String connId, CompletableFuture<String> future) {
+            this.connId = connId;
+            this.future = future;
+        }
+    }
 
     private static final class Stream {
         final String connId;
         final java.io.Closeable channel;
         final OutputStream out;
+        final ExecutorService writer = Executors.newSingleThreadExecutor();
 
         Stream(String connId, java.io.Closeable channel, OutputStream out) {
             this.connId = connId;
@@ -112,11 +133,12 @@ public class SshBridgePlugin extends Plugin {
 
     private static final class Conn {
         final SSHClient client;
-        Session shellSession;
-        Session.Shell shell;
+        volatile Session shellSession;
+        volatile Session.Shell shell;
         final Map<String, Session> execs = new ConcurrentHashMap<>();
+        final ExecutorService writer = Executors.newSingleThreadExecutor();
         volatile boolean closing;
-        volatile boolean closedEmitted;
+        final AtomicBoolean closedEmitted = new AtomicBoolean(false);
 
         Conn(SSHClient client) {
             this.client = client;
@@ -148,8 +170,7 @@ public class SshBridgePlugin extends Plugin {
     }
 
     private void emitClosed(String id, Conn c, String reason) {
-        if (c.closedEmitted) return;
-        c.closedEmitted = true;
+        if (!c.closedEmitted.compareAndSet(false, true)) return;
         JSObject o = new JSObject();
         o.put("id", id);
         o.put("reason", reason == null ? "" : reason);
@@ -194,29 +215,37 @@ public class SshBridgePlugin extends Plugin {
 
     @PluginMethod
     public void readText(PluginCall call) {
-        File f = new File(getContext().getFilesDir(), safeName(call.getString("name", "")));
         JSObject r = new JSObject();
         try {
+            File f = new File(getContext().getFilesDir(), safeName(call.getString("name", "")));
             r.put("data", f.exists() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : null);
             call.resolve(r);
         } catch (Exception e) {
-            call.reject("Could not read " + f.getName() + ": " + e.getMessage());
+            call.reject("Could not read file: " + e.getMessage());
         }
     }
 
     @PluginMethod
     public void writeText(PluginCall call) {
         File dir = getContext().getFilesDir();
-        String name = safeName(call.getString("name", ""));
-        File tmp = new File(dir, name + ".tmp");
+        String name;
+        try {
+            name = safeName(call.getString("name", ""));
+        } catch (IllegalArgumentException e) {
+            call.reject(e.getMessage());
+            return;
+        }
+        File tmp = new File(dir, name + "." + UUID.randomUUID().toString() + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(call.getString("data", "").getBytes(StandardCharsets.UTF_8));
             out.getFD().sync();
         } catch (Exception e) {
+            tmp.delete();
             call.reject("Could not write " + name + ": " + e.getMessage());
             return;
         }
         if (!tmp.renameTo(new File(dir, name))) {
+            tmp.delete();
             call.reject("Could not save " + name);
             return;
         }
@@ -228,7 +257,7 @@ public class SshBridgePlugin extends Plugin {
         return n;
     }
 
-    private SecretKey secretKey() throws Exception {
+    private synchronized SecretKey secretKey() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         if (!ks.containsAlias(KEY_ALIAS)) {
@@ -319,10 +348,14 @@ public class SshBridgePlugin extends Plugin {
             call.reject("Unsupported link");
             return;
         }
-        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        getContext().startActivity(i);
-        call.resolve();
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("No app available to open link: " + e.getMessage());
+        }
     }
 
     // ------------------------------------------------------------------ sync file (Storage Access Framework)
@@ -330,13 +363,17 @@ public class SshBridgePlugin extends Plugin {
     /** Let the user open or create the sync file in any document provider (Drive, Dropbox, local, Syncthing…). */
     @PluginMethod
     public void pickDocument(PluginCall call) {
-        boolean create = "create".equals(call.getString("mode", "open"));
-        Intent i = new Intent(create ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType(create ? "application/json" : "*/*");
-        if (create) i.putExtra(Intent.EXTRA_TITLE, call.getString("name", "sshbar-sync.json"));
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        startActivityForResult(call, i, "onDocumentPicked");
+        try {
+            boolean create = "create".equals(call.getString("mode", "open"));
+            Intent i = new Intent(create ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType(create ? "application/json" : "*/*");
+            if (create) i.putExtra(Intent.EXTRA_TITLE, call.getString("name", "sshbar-sync.json"));
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(call, i, "onDocumentPicked");
+        } catch (Exception e) {
+            call.reject("Could not open the file picker: " + e.getMessage());
+        }
     }
 
     @ActivityCallback
@@ -368,12 +405,29 @@ public class SshBridgePlugin extends Plugin {
     @PluginMethod
     public void readUri(PluginCall call) {
         final String uri = call.getString("uri", "");
+        final Uri parsed = Uri.parse(uri);
+        if (!"content".equals(parsed.getScheme())) {
+            call.reject("Unsupported URI scheme");
+            return;
+        }
         pool.execute(() -> {
-            try (InputStream in = getContext().getContentResolver().openInputStream(Uri.parse(uri))) {
+            try (InputStream in = getContext().getContentResolver().openInputStream(parsed)) {
+                if (in == null) {
+                    call.reject("Could not read the sync file: provider returned no stream");
+                    return;
+                }
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 byte[] buf = new byte[65536];
                 int n;
-                while (in != null && (n = in.read(buf)) > 0) out.write(buf, 0, n);
+                int total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > MAX_SYNC_FILE_BYTES) {
+                        call.reject("The sync file is too large (limit 32 MB)");
+                        return;
+                    }
+                    out.write(buf, 0, n);
+                }
                 JSObject r = new JSObject();
                 r.put("data", out.toString("UTF-8"));
                 call.resolve(r);
@@ -390,11 +444,16 @@ public class SshBridgePlugin extends Plugin {
     @PluginMethod
     public void writeUri(PluginCall call) {
         final String uri = call.getString("uri", "");
+        final Uri parsed = Uri.parse(uri);
+        if (!"content".equals(parsed.getScheme())) {
+            call.reject("Unsupported URI scheme");
+            return;
+        }
         final byte[] data = call.getString("data", "").getBytes(StandardCharsets.UTF_8);
         pool.execute(() -> {
             Exception last = null;
-            for (String mode : new String[] { "wt", "w" }) { // "wt" truncates; a few providers only accept "w"
-                try (OutputStream out = getContext().getContentResolver().openOutputStream(Uri.parse(uri), mode)) {
+            for (String mode : new String[] { "wt", "rwt" }) { // always truncate; never leave trailing JSON bytes
+                try (OutputStream out = getContext().getContentResolver().openOutputStream(parsed, mode)) {
                     if (out == null) throw new java.io.IOException("provider returned no stream");
                     out.write(data);
                     out.flush();
@@ -403,6 +462,19 @@ public class SshBridgePlugin extends Plugin {
                 } catch (Exception e) {
                     last = e;
                 }
+            }
+            // Fallback for providers that only support "w": truncate via FileChannel when backed by a seekable fd.
+            try (android.os.ParcelFileDescriptor pfd = getContext().getContentResolver().openFileDescriptor(parsed, "w")) {
+                if (pfd == null) throw new java.io.IOException("provider returned no descriptor");
+                try (FileOutputStream out = new FileOutputStream(pfd.getFileDescriptor())) {
+                    out.getChannel().truncate(0);
+                    out.write(data);
+                    out.flush();
+                    call.resolve();
+                    return;
+                }
+            } catch (Exception e) {
+                if (last == null) last = e;
             }
             call.reject("Could not write the sync file: " + (last == null ? "" : last.getMessage()));
         });
@@ -484,11 +556,11 @@ public class SshBridgePlugin extends Plugin {
         final int r = call.getInt("r", 8);
         final int p = call.getInt("p", 1);
         final int len = call.getInt("dkLen", 32);
-        if (n < 16384 || n > 4194304 || r < 1 || r > 32 || p < 1 || p > 16 || len != 32) {
+        if (n < 16384 || n > 4194304 || (n & (n - 1)) != 0 || r < 1 || r > 32 || p < 1 || p > 16 || len != 32 || salt.isEmpty() || 128L * n * r > MAX_SCRYPT_MEM_BYTES) {
             call.reject("Unsupported key derivation parameters");
             return;
         }
-        pool.execute(() -> {
+        scryptPool.execute(() -> {
             try {
                 byte[] pw = Normalizer.normalize(password, Normalizer.Form.NFC).getBytes(StandardCharsets.UTF_8);
                 byte[] key = SCrypt.generate(pw, Base64.decode(salt, Base64.NO_WRAP), n, r, p, len);
@@ -510,50 +582,83 @@ public class SshBridgePlugin extends Plugin {
         final String host = call.getString("host", "");
         final int port = call.getInt("port", 22);
         final String viaId = call.getString("viaId");
+        final List<String> knownTypes = new ArrayList<>();
+        JSArray arr = call.getArray("knownKeyTypes");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String t = arr.optString(i, "");
+                if (!t.isEmpty()) knownTypes.add(t);
+            }
+        }
+        cancelledOpens.remove(id);
         pool.execute(() -> {
             final PublicKey[] seen = new PublicKey[1];
+            final byte[][] seenBlob = new byte[1][];
             SSHClient client = new SSHClient(new DefaultConfig());
+            DirectConnection dc = null;
+            openingConns.put(id, client);
             try {
+                if (cancelledOpens.contains(id)) throw new IllegalStateException("Cancelled");
                 client.setConnectTimeout(15000);
                 client.addHostKeyVerifier(new HostKeyVerifier() {
                     @Override
                     public boolean verify(String h, int p, PublicKey key) {
-                        seen[0] = key; // the decision is made in TypeScript before any credential is sent
+                        byte[] blob = new Buffer.PlainBuffer().putPublicKey(key).getCompactData();
+                        // On SSH key re-exchange, require the exact same host key that was accepted initially.
+                        if (seenBlob[0] != null) return MessageDigest.isEqual(seenBlob[0], blob);
+                        seen[0] = key; // initial decision is made in TypeScript before any credential is sent
+                        seenBlob[0] = blob;
                         return true;
                     }
 
                     @Override
                     public List<String> findExistingAlgorithms(String h, int p) {
-                        return Collections.emptyList();
+                        return knownTypes.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(knownTypes);
                     }
                 });
                 if (viaId != null && !viaId.isEmpty()) {
                     Conn via = conns.get(viaId);
                     if (via == null) throw new IllegalStateException("The jump host connection is closed");
-                    DirectConnection dc = via.client.newDirectConnection(host, port);
+                    dc = via.client.newDirectConnection(host, port);
                     client.connectVia(dc);
                 } else {
                     client.connect(host, port);
                 }
+                if (seen[0] == null || seenBlob[0] == null) throw new IllegalStateException("Server sent no host key");
+                if (cancelledOpens.remove(id)) throw new IllegalStateException("Cancelled");
                 client.getConnection().getKeepAlive().setKeepAliveInterval(15);
-                final Conn c = new Conn(client);
-                conns.put(id, c);
-                client.getTransport().setDisconnectListener((reason, message) -> {
-                    if (!c.closing) emitClosed(id, c, message);
-                });
-                byte[] blob = new Buffer.PlainBuffer().putPublicKey(seen[0]).getCompactData();
+                byte[] blob = seenBlob[0];
                 String fp = Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(blob), Base64.NO_WRAP | Base64.NO_PADDING);
                 JSObject r = new JSObject();
                 r.put("keyType", KeyType.fromKey(seen[0]).toString());
                 r.put("fingerprint", "SHA256:" + fp);
                 r.put("key", b64(blob, blob.length));
+
+                final Conn c = new Conn(client);
+                Conn prev = conns.put(id, c);
+                if (prev != null) closeQuietly(prev);
+                if (cancelledOpens.remove(id)) {
+                    conns.remove(id, c);
+                    throw new IllegalStateException("Cancelled");
+                }
+                client.getTransport().setDisconnectListener((reason, message) -> {
+                    if (!c.closing) emitClosed(id, c, message);
+                });
                 call.resolve(r);
             } catch (Exception e) {
                 try {
                     client.disconnect();
                 } catch (Exception ignored) {
                 }
+                if (dc != null) {
+                    try {
+                        dc.close();
+                    } catch (Exception ignored) {
+                    }
+                }
                 call.reject(friendly(e, host, port));
+            } finally {
+                openingConns.remove(id, client);
             }
         });
     }
@@ -658,7 +763,7 @@ public class SshBridgePlugin extends Plugin {
                     public char[] getResponse(String prompt, boolean echo) {
                         String requestId = UUID.randomUUID().toString();
                         CompletableFuture<String> f = new CompletableFuture<>();
-                        kbdAnswers.put(requestId, f);
+                        kbdAnswers.put(requestId, new KbdPending(id, f));
                         JSObject ev = new JSObject();
                         ev.put("id", id);
                         ev.put("requestId", requestId);
@@ -669,9 +774,12 @@ public class SshBridgePlugin extends Plugin {
                         notifyListeners("kbdPrompt", ev);
                         try {
                             String a = f.get(5, TimeUnit.MINUTES);
-                            return a == null ? new char[0] : a.toCharArray();
+                            if (a == null) throw new RuntimeException("Authentication cancelled");
+                            return a.toCharArray();
+                        } catch (RuntimeException e) {
+                            throw e;
                         } catch (Exception e) {
-                            return new char[0];
+                            throw new RuntimeException("Authentication cancelled", e);
                         } finally {
                             kbdAnswers.remove(requestId);
                         }
@@ -693,8 +801,8 @@ public class SshBridgePlugin extends Plugin {
 
     @PluginMethod
     public void sshKeyboardRespond(PluginCall call) {
-        CompletableFuture<String> f = kbdAnswers.get(call.getString("requestId", ""));
-        if (f != null) f.complete(call.getString("answer"));
+        KbdPending p = kbdAnswers.get(call.getString("requestId", ""));
+        if (p != null) p.future.complete(call.getString("answer"));
         call.resolve();
     }
 
@@ -706,12 +814,15 @@ public class SshBridgePlugin extends Plugin {
         final int cols = call.getInt("cols", 80);
         final int rows = call.getInt("rows", 24);
         pool.execute(() -> {
+            Session s = null;
+            boolean resolved = false;
             try {
-                Session s = c.client.startSession();
+                s = c.client.startSession();
                 s.allocatePTY("xterm-256color", cols, rows, 0, 0, Collections.<PTYMode, Integer>emptyMap());
                 Session.Shell shell = s.startShell();
                 c.shellSession = s;
                 c.shell = shell;
+                resolved = true;
                 call.resolve();
                 InputStream in = shell.getInputStream();
                 byte[] buf = new byte[16384];
@@ -722,24 +833,43 @@ public class SshBridgePlugin extends Plugin {
                     ev.put("data", b64(buf, n));
                     notifyListeners("data", ev);
                 }
-                if (!c.closing) emitClosed(id, c, "Shell exited");
+                if (!c.closing) {
+                    emitClosed(id, c, c.client.isConnected() ? "Shell exited" : "Connection lost");
+                }
             } catch (Exception e) {
-                if (c.shell == null) call.reject("Could not open a shell: " + e.getMessage());
-                else if (!c.closing) emitClosed(id, c, e.getMessage());
+                if (!resolved) {
+                    if (s != null) {
+                        try {
+                            s.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    call.reject("Could not open a shell: " + e.getMessage());
+                } else if (!c.closing) {
+                    emitClosed(id, c, e.getMessage());
+                }
             }
         });
     }
 
     @PluginMethod
     public void sshWrite(PluginCall call) {
-        Conn c = conns.get(call.getString("id", ""));
-        // runs on Capacitor's plugin thread, one call at a time, so keystrokes keep their order
-        if (c != null && c.shell != null) {
+        final Conn c = conns.get(call.getString("id", ""));
+        final String data = call.getString("data", "");
+        // Each connection has its own single-threaded writer so keystrokes keep order without blocking CapacitorPlugins.
+        if (c != null && !c.closing) {
             try {
-                OutputStream out = c.shell.getOutputStream();
-                out.write(call.getString("data", "").getBytes(StandardCharsets.UTF_8));
-                out.flush();
-            } catch (Exception ignored) {
+                c.writer.execute(() -> {
+                    Session.Shell sh = c.shell;
+                    if (sh == null || c.closing) return;
+                    try {
+                        OutputStream out = sh.getOutputStream();
+                        out.write(data.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    } catch (Exception ignored) {
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
             }
         }
         call.resolve();
@@ -747,11 +877,20 @@ public class SshBridgePlugin extends Plugin {
 
     @PluginMethod
     public void sshResize(PluginCall call) {
-        Conn c = conns.get(call.getString("id", ""));
-        if (c != null && c.shell != null) {
+        final Conn c = conns.get(call.getString("id", ""));
+        final int cols = call.getInt("cols", 80);
+        final int rows = call.getInt("rows", 24);
+        if (c != null && !c.closing) {
             try {
-                c.shell.changeWindowDimensions(call.getInt("cols", 80), call.getInt("rows", 24), 0, 0);
-            } catch (Exception ignored) {
+                c.writer.execute(() -> {
+                    Session.Shell sh = c.shell;
+                    if (sh == null || c.closing) return;
+                    try {
+                        sh.changeWindowDimensions(cols, rows, 0, 0);
+                    } catch (Exception ignored) {
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
             }
         }
         call.resolve();
@@ -766,10 +905,12 @@ public class SshBridgePlugin extends Plugin {
         final String command = call.getString("command", "");
         pool.execute(() -> {
             Session s = null;
+            boolean resolved = false;
             try {
                 s = c.client.startSession();
                 c.execs.put(execId, s);
                 Session.Command cmd = s.exec(command);
+                resolved = true;
                 call.resolve();
                 InputStream in = cmd.getInputStream();
                 byte[] buf = new byte[16384];
@@ -782,7 +923,7 @@ public class SshBridgePlugin extends Plugin {
                     notifyListeners("execData", ev);
                 }
             } catch (Exception e) {
-                if (s == null) call.reject(e.getMessage());
+                if (!resolved) call.reject(e.getMessage());
             } finally {
                 c.execs.remove(execId);
                 if (s != null) {
@@ -802,12 +943,14 @@ public class SshBridgePlugin extends Plugin {
     @PluginMethod
     public void sshExecClose(PluginCall call) {
         Conn c = conns.get(call.getString("id", ""));
-        Session s = c == null ? null : c.execs.remove(call.getString("execId", ""));
+        final Session s = c == null ? null : c.execs.remove(call.getString("execId", ""));
         if (s != null) {
-            try {
-                s.close();
-            } catch (Exception ignored) {
-            }
+            pool.execute(() -> {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
+                }
+            });
         }
         call.resolve();
     }
@@ -823,15 +966,17 @@ public class SshBridgePlugin extends Plugin {
         final String command = call.getString("command", "");
         final String host = call.getString("host", "");
         final int port = call.getInt("port", 0);
-        if (streamId.isEmpty() || streams.containsKey(streamId)) {
+        if (streamId.isEmpty() || streams.containsKey(streamId) || !openingStreams.add(streamId)) {
             call.reject("Invalid stream id");
             return;
         }
         pool.execute(() -> {
             java.io.Closeable channel = null;
+            Stream created = null;
             Integer exitCode = null;
             final StringBuilder stderr = new StringBuilder();
             Thread errReader = null;
+            boolean resolved = false;
             try {
                 InputStream in;
                 if ("exec".equals(kind)) {
@@ -839,7 +984,9 @@ public class SshBridgePlugin extends Plugin {
                     channel = s;
                     final Session.Command cmd = s.exec(command);
                     in = cmd.getInputStream();
-                    streams.put(streamId, new Stream(id, s, cmd.getOutputStream()));
+                    created = new Stream(id, s, cmd.getOutputStream());
+                    streams.put(streamId, created);
+                    openingStreams.remove(streamId);
                     final InputStream err = cmd.getErrorStream();
                     errReader = new Thread(() -> {
                         byte[] eb = new byte[1024];
@@ -855,6 +1002,7 @@ public class SshBridgePlugin extends Plugin {
                         }
                     });
                     errReader.start();
+                    resolved = true;
                     call.resolve();
                     pump(streamId, in);
                     try {
@@ -869,15 +1017,24 @@ public class SshBridgePlugin extends Plugin {
                 } else if ("tcp".equals(kind)) {
                     DirectConnection dc = c.client.newDirectConnection(host, port);
                     channel = dc;
-                    streams.put(streamId, new Stream(id, dc, dc.getOutputStream()));
+                    created = new Stream(id, dc, dc.getOutputStream());
+                    streams.put(streamId, created);
+                    openingStreams.remove(streamId);
+                    resolved = true;
                     call.resolve();
                     pump(streamId, dc.getInputStream());
                 } else {
+                    openingStreams.remove(streamId);
                     call.reject("Invalid stream kind");
                     return;
                 }
             } catch (Exception e) {
-                if (!streams.containsKey(streamId)) {
+                openingStreams.remove(streamId);
+                if (!resolved) {
+                    if (created != null) {
+                        streams.remove(streamId, created);
+                        created.writer.shutdownNow();
+                    }
                     call.reject(friendly(e, host.isEmpty() ? "server" : host, port));
                     if (channel != null) {
                         try {
@@ -890,8 +1047,14 @@ public class SshBridgePlugin extends Plugin {
                 synchronized (stderr) {
                     if (stderr.length() == 0 && e.getMessage() != null) stderr.append(e.getMessage());
                 }
+            } finally {
+                openingStreams.remove(streamId);
             }
-            streams.remove(streamId);
+            if (created != null) {
+                streams.remove(streamId, created);
+                created.writer.shutdownNow();
+            }
+            if (errReader != null) errReader.interrupt();
             if (channel != null) {
                 try {
                     channel.close();
@@ -922,13 +1085,19 @@ public class SshBridgePlugin extends Plugin {
 
     @PluginMethod
     public void streamWrite(PluginCall call) {
-        Stream st = streams.get(call.getString("streamId", ""));
-        // runs on Capacitor's plugin thread, one call at a time, so the bytes keep their order
+        final Stream st = streams.get(call.getString("streamId", ""));
+        final String b64Data = call.getString("data", "");
+        // Each stream has its own single-threaded writer so bytes stay ordered without blocking CapacitorPlugins.
         if (st != null) {
             try {
-                st.out.write(Base64.decode(call.getString("data", ""), Base64.DEFAULT));
-                st.out.flush();
-            } catch (Exception ignored) {
+                st.writer.execute(() -> {
+                    try {
+                        st.out.write(Base64.decode(b64Data, Base64.DEFAULT));
+                        st.out.flush();
+                    } catch (Exception ignored) {
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
             }
         }
         call.resolve();
@@ -951,22 +1120,34 @@ public class SshBridgePlugin extends Plugin {
     @PluginMethod
     public void sshClose(PluginCall call) {
         final String id = call.getString("id", "");
-        Conn c = conns.remove(id);
-        if (c != null) {
-            for (Stream st : streams.values()) {
-                if (!st.connId.equals(id)) continue;
+        cancelledOpens.add(id);
+        final SSHClient opening = openingConns.remove(id);
+        final Conn c = conns.remove(id);
+        for (Map.Entry<String, KbdPending> e : kbdAnswers.entrySet()) {
+            if (id.equals(e.getValue().connId)) e.getValue().future.complete(null);
+        }
+        pool.execute(() -> {
+            if (opening != null) {
                 try {
-                    st.out.close();
+                    opening.disconnect();
                 } catch (Exception ignored) {
                 }
             }
-            pool.execute(() -> closeQuietly(c));
-        }
+            for (Stream st : streams.values()) {
+                if (!st.connId.equals(id)) continue;
+                try {
+                    st.channel.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (c != null) closeQuietly(c);
+        });
         call.resolve();
     }
 
     private static void closeQuietly(Conn c) {
         c.closing = true;
+        c.writer.shutdownNow();
         for (Session s : c.execs.values()) {
             try {
                 s.close();
@@ -974,7 +1155,8 @@ public class SshBridgePlugin extends Plugin {
             }
         }
         try {
-            if (c.shellSession != null) c.shellSession.close();
+            Session sh = c.shellSession;
+            if (sh != null) sh.close();
         } catch (Exception ignored) {
         }
         try {
@@ -985,8 +1167,14 @@ public class SshBridgePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        for (Conn c : conns.values()) closeQuietly(c);
+        final List<Conn> toClose = new ArrayList<>(conns.values());
         conns.clear();
+        for (KbdPending p : kbdAnswers.values()) p.future.complete(null);
+        kbdAnswers.clear();
+        new Thread(() -> {
+            for (Conn c : toClose) closeQuietly(c);
+        }, "sshbar-destroy").start();
         pool.shutdownNow();
+        scryptPool.shutdownNow();
     }
 }

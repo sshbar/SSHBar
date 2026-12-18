@@ -34,24 +34,50 @@ function loadLast(hostId: string): DesktopTarget | null {
 export const describeTarget = (t: DesktopTarget): string =>
   t.kind === 'proxmox' ? `VM ${t.vmid}${t.name ? ` (${t.name})` : ''}` : `${t.host}:${t.port}`
 
+const MAX_CMD_BYTES = 2 * 1024 * 1024
+const CMD_TIMEOUT_MS = 20_000
+
 /** Runs a command over the session and returns its output (the Proxmox VM list). */
 function runCommand(sessionId: string, command: string): Promise<{ out: string; error?: string; exitCode?: number }> {
   return new Promise((resolve, reject) => {
     const id = crypto.randomUUID()
     const chunks: Uint8Array[] = []
-    const offData = api.streams.onData((sid, d) => sid === id && chunks.push(new Uint8Array(d)))
-    const offEnd = api.streams.onEnd((sid, end) => {
-      if (sid !== id) return
+    let bytes = 0
+    let done = false
+    const cleanup = (): void => {
+      clearTimeout(timer)
       offData()
       offEnd()
-      const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0))
+    }
+    const timer = setTimeout(() => {
+      if (done) return
+      done = true
+      cleanup()
+      api.streams.close(id)
+      reject(new Error('Command timed out'))
+    }, CMD_TIMEOUT_MS)
+    const offData = api.streams.onData((sid, d) => {
+      if (sid !== id || done) return
+      if (bytes + d.length > MAX_CMD_BYTES) return
+      bytes += d.length
+      chunks.push(new Uint8Array(d))
+    })
+    const offEnd = api.streams.onEnd((sid, end) => {
+      if (sid !== id || done) return
+      done = true
+      cleanup()
+      const all = new Uint8Array(bytes)
       let o = 0
-      for (const c of chunks) all.set(c, (o += c.length) - c.length)
+      for (const c of chunks) {
+        all.set(c, o)
+        o += c.length
+      }
       resolve({ out: new TextDecoder().decode(all), ...end })
     })
     api.streams.open(sessionId, id, { kind: 'exec', command }).catch((e) => {
-      offData()
-      offEnd()
+      if (done) return
+      done = true
+      cleanup()
       reject(e)
     })
   })
@@ -69,6 +95,8 @@ export function DesktopPane({ sessionId, connected, visible }: { sessionId: stri
   const screenRef = useRef<HTMLDivElement>(null)
   const rfbRef = useRef<RFB | null>(null)
   const channelRef = useRef<StreamChannel | null>(null)
+  const connectGenRef = useRef(0)
+  const mountedRef = useRef(true)
   const kbdRef = useRef<HTMLDivElement>(null)
   const [mods, setMods] = useState<HeldModifiers>({ ctrl: false, alt: false, meta: false })
   const modsRef = useRef(mods)
@@ -81,7 +109,9 @@ export function DesktopPane({ sessionId, connected, visible }: { sessionId: stri
   }, [])
 
   const stop = useCallback(() => {
+    connectGenRef.current++
     const rfb = rfbRef.current
+    const channel = channelRef.current
     rfbRef.current = null
     channelRef.current = null
     try {
@@ -89,14 +119,26 @@ export function DesktopPane({ sessionId, connected, visible }: { sessionId: stri
     } catch {
       /* already gone */
     }
+    try {
+      channel?.close()
+    } catch {
+      /* already gone */
+    }
   }, [])
 
   // the viewer goes with the tab
-  useEffect(() => stop, [stop])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      stop()
+    }
+  }, [stop])
 
   const connect = useCallback(
     async (t: DesktopTarget) => {
       stop()
+      const gen = connectGenRef.current
       const screen = screenRef.current
       if (!screen || !host) return
       screen.replaceChildren()
@@ -104,54 +146,65 @@ export function DesktopPane({ sessionId, connected, visible }: { sessionId: stri
       setTitle(describeTarget(t))
       setPhase({ at: 'connecting' })
       localStorage.setItem(lastKey(host.id), JSON.stringify(t))
-      let rfb: RFB
-      let channel: StreamChannel
       try {
-        ;({ rfb, channel } = await connectDesktop(sessionId, t, screen))
-      } catch (e) {
-        setPhase({ at: 'ended', error: t.kind === 'vnc' ? `${t.host}:${t.port}: ${errorText(e)}` : errorText(e) })
-        return
-      }
-      rfbRef.current = rfb
-      channelRef.current = channel
-      applyScale(rfb, scale)
-      rfb.background = '#0d1016'
-      rfb.showDotCursor = isMobile
-      rfb.qualityLevel = isMobile ? 5 : 7
-      rfb.compressionLevel = isMobile ? 6 : 2
-      // on phones the hidden input below holds the focus, so the soft keyboard stays up
-      rfb.focusOnClick = !isMobile
-      rfb.addEventListener('connect', () => {
-        if (rfbRef.current !== rfb) return
-        setPhase({ at: 'connected' })
-        if (!isMobile) rfb.focus()
-      })
-      rfb.addEventListener('desktopname', (e) => {
-        const name = (e as CustomEvent<{ name: string }>).detail.name
-        if (name) setTitle(`${describeTarget(t)} · ${name}`)
-      })
-      rfb.addEventListener('credentialsrequired', (e) => {
-        const types = (e as CustomEvent<{ types: string[] }>).detail.types ?? []
-        setPhase({ at: 'password', username: types.includes('username') })
-      })
-      rfb.addEventListener('securityfailure', (e) => {
-        const reason = (e as CustomEvent<{ reason?: string }>).detail.reason
-        if (rfbRef.current === rfb) setPhase({ at: 'ended', error: `Authentication failed${reason ? `: ${reason}` : ''}` })
-      })
-      rfb.addEventListener('disconnect', (e) => {
-        if (rfbRef.current !== rfb) return
-        rfbRef.current = null
-        const end = channel.end
-        const clean = (e as CustomEvent<{ clean: boolean }>).detail.clean
-        setPhase((p) => {
-          if (p.at === 'ended') return p // securityfailure said why
-          let error: string | undefined
-          if (t.kind === 'proxmox' && (end?.error || (end?.exitCode ?? 0) !== 0)) error = proxmoxError(end?.error ?? '', end?.exitCode)
-          else if (end?.error) error = t.kind === 'vnc' ? `${t.host}:${t.port}: ${end.error.trim()}` : end.error.trim()
-          else if (!clean) error = p.at === 'connecting' ? 'The VNC server closed the connection during the handshake' : 'The connection was lost'
-          return { at: 'ended', error }
+        await connectDesktop(sessionId, t, screen, (rfb, channel) => {
+          if (!mountedRef.current || connectGenRef.current !== gen) {
+            try {
+              rfb.disconnect()
+            } catch {
+              /* ignore */
+            }
+            channel.close()
+            return
+          }
+          rfbRef.current = rfb
+          channelRef.current = channel
+          applyScale(rfb, scale)
+          rfb.background = '#0d1016'
+          rfb.showDotCursor = isMobile
+          rfb.qualityLevel = isMobile ? 5 : 7
+          rfb.compressionLevel = isMobile ? 6 : 2
+          // on phones the hidden input below holds the focus, so the soft keyboard stays up
+          rfb.focusOnClick = !isMobile
+          rfb.addEventListener('connect', () => {
+            if (rfbRef.current !== rfb) return
+            setPhase({ at: 'connected' })
+            if (!isMobile) rfb.focus()
+          })
+          rfb.addEventListener('desktopname', (e) => {
+            if (rfbRef.current !== rfb) return
+            const name = (e as CustomEvent<{ name: string }>).detail.name
+            if (name) setTitle(`${describeTarget(t)} · ${name}`)
+          })
+          rfb.addEventListener('credentialsrequired', (e) => {
+            if (rfbRef.current !== rfb) return
+            const types = (e as CustomEvent<{ types: string[] }>).detail.types ?? []
+            setPhase({ at: 'password', username: types.includes('username') })
+          })
+          rfb.addEventListener('securityfailure', (e) => {
+            const reason = (e as CustomEvent<{ reason?: string }>).detail.reason
+            if (rfbRef.current === rfb) setPhase({ at: 'ended', error: `Authentication failed${reason ? `: ${reason}` : ''}` })
+          })
+          rfb.addEventListener('disconnect', (e) => {
+            if (rfbRef.current !== rfb) return
+            rfbRef.current = null
+            channelRef.current = null
+            const end = channel.end
+            const clean = (e as CustomEvent<{ clean: boolean }>).detail.clean
+            setPhase((p) => {
+              if (p.at === 'ended') return p // securityfailure said why
+              let error: string | undefined
+              if (t.kind === 'proxmox' && (end?.error || (end?.exitCode ?? 0) !== 0)) error = proxmoxError(end?.error ?? '', end?.exitCode)
+              else if (end?.error) error = t.kind === 'vnc' ? `${t.host}:${t.port}: ${end.error.trim()}` : end.error.trim()
+              else if (!clean) error = p.at === 'connecting' ? 'The VNC server closed the connection during the handshake' : 'The connection was lost'
+              return { at: 'ended', error }
+            })
+          })
         })
-      })
+      } catch (e) {
+        if (!mountedRef.current || connectGenRef.current !== gen) return
+        setPhase({ at: 'ended', error: t.kind === 'vnc' ? `${t.host}:${t.port}: ${errorText(e)}` : errorText(e) })
+      }
     },
     [host, sessionId, scale, isMobile, stop, applyScale]
   )
@@ -259,6 +312,7 @@ export function DesktopPane({ sessionId, connected, visible }: { sessionId: stri
               className="btn sm"
               title="Close the desktop (the SSH session stays connected)"
               onClick={() => {
+                resumeRef.current = null
                 stop()
                 setPhase({ at: 'pick' })
               }}
@@ -266,7 +320,13 @@ export function DesktopPane({ sessionId, connected, visible }: { sessionId: stri
               <MonitorX size={13} /> {isMobile ? '' : 'Close desktop'}
             </button>
           ) : (
-            <button className="btn sm" onClick={() => setPhase({ at: 'pick' })}>
+            <button
+              className="btn sm"
+              onClick={() => {
+                resumeRef.current = null
+                setPhase({ at: 'pick' })
+              }}
+            >
               Back
             </button>
           )}
@@ -308,7 +368,13 @@ export function DesktopPane({ sessionId, connected, visible }: { sessionId: stri
                     <RefreshCw size={14} /> Reconnect
                   </button>
                 )}
-                <button className="btn" onClick={() => setPhase({ at: 'pick' })}>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    resumeRef.current = null
+                    setPhase({ at: 'pick' })
+                  }}
+                >
                   Choose another
                 </button>
               </div>

@@ -194,7 +194,12 @@ export function HostsView() {
                           ))}
                         </div>
                       </div>
-                      <div className="host-actions" onClick={(e) => e.stopPropagation()}>
+                      <div
+                        className="host-actions"
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
+                      >
                         <button className="btn primary sm" onClick={() => void connect(h.id)}>
                           Connect
                         </button>

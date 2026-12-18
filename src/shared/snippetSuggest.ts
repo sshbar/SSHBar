@@ -11,10 +11,13 @@ export const SUGGEST_LIMIT = 6
 const PASTE_START = '\x1b[200~'
 const PASTE_END = '\x1b[201~'
 
+const MAX_LINE_CHARS = 8192
+
 export class InputLine {
   private chars: string[] = []
   private known = true
   private inPaste = false
+  private pasteTail = ''
 
   /** what was typed on this line, or null when it can't be known */
   get text(): string | null {
@@ -25,6 +28,7 @@ export class InputLine {
     this.chars = []
     this.known = true
     this.inPaste = false
+    this.pasteTail = ''
   }
 
   /** Follow data sent to the shell (keystrokes, pastes, accepted suggestions). */
@@ -32,20 +36,45 @@ export class InputLine {
     let i = 0
     while (i < data.length) {
       if (this.inPaste) {
-        const end = data.indexOf(PASTE_END, i)
-        const chunk = data.slice(i, end < 0 ? data.length : end)
+        const combined = this.pasteTail + data.slice(i)
+        const end = combined.indexOf(PASTE_END)
+        let chunk: string
+        if (end < 0) {
+          // keep a trailing prefix of PASTE_END in case the terminator is split across chunks
+          let keep = 0
+          for (let k = Math.min(PASTE_END.length - 1, combined.length); k > 0; k--) {
+            if (PASTE_END.startsWith(combined.slice(combined.length - k))) {
+              keep = k
+              break
+            }
+          }
+          chunk = combined.slice(0, combined.length - keep)
+          this.pasteTail = combined.slice(combined.length - keep)
+          i = data.length
+        } else {
+          chunk = combined.slice(0, end)
+          this.pasteTail = ''
+          this.inPaste = false
+          i = data.length - (combined.length - (end + PASTE_END.length))
+        }
         // a multi-line paste is run line by line by the shell (or edited in ways we can't follow)
         if (/[\r\n]/.test(chunk) || hasControl(chunk)) this.known = false
-        else if (this.known) this.chars.push(...chunk)
-        if (end < 0) return
-        this.inPaste = false
-        i = end + PASTE_END.length
+        else if (this.known) {
+          for (const ch of chunk) {
+            if (this.chars.length >= MAX_LINE_CHARS) {
+              this.known = false
+              break
+            }
+            this.chars.push(ch)
+          }
+        }
         continue
       }
       const c = data[i]
       if (c === '\x1b') {
         if (data.startsWith(PASTE_START, i)) {
           this.inPaste = true
+          this.pasteTail = ''
           i += PASTE_START.length
           continue
         }
@@ -75,9 +104,14 @@ export class InputLine {
       } else if (c < ' ') {
         this.known = false // Tab completion, Ctrl+A/E/R/…
       } else if (this.known) {
-        // keep surrogate pairs together so Backspace removes whole characters
-        if (c >= '\ud800' && c <= '\udbff' && i < data.length) this.chars.push(c + data[i++])
-        else this.chars.push(c)
+        if (this.chars.length >= MAX_LINE_CHARS) {
+          this.known = false
+        } else if (c >= '\ud800' && c <= '\udbff' && i < data.length) {
+          // keep surrogate pairs together so Backspace removes whole characters
+          this.chars.push(c + data[i++])
+        } else {
+          this.chars.push(c)
+        }
       }
     }
   }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { CornerLeftUp, FilePlus2, FileText, Folder, LoaderCircle } from 'lucide-react'
 import { api } from '../api'
 import { bytes, errorText } from '../format'
@@ -25,6 +25,7 @@ export function SmbBrowser({ onPick, onCancel }: { onPick(path: string, mode: 'o
   const [entries, setEntries] = useState<SmbEntry[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const openSeqRef = useRef(0)
 
   useEffect(() => {
     void smb
@@ -41,6 +42,7 @@ export function SmbBrowser({ onPick, onCancel }: { onPick(path: string, mode: 'o
   }, [smb])
 
   const open = async (l: SmbLogin, d: string, fallbackToRoot = false): Promise<void> => {
+    const seq = ++openSeqRef.current
     setBusy(true)
     setError('')
     try {
@@ -54,13 +56,15 @@ export function SmbBrowser({ onPick, onCancel }: { onPick(path: string, mode: 'o
         target = ''
         list = await smb.list(l, target)
       }
+      if (seq !== openSeqRef.current) return
       setLogin(l)
       setDir(target)
       setEntries(list)
     } catch (e) {
+      if (seq !== openSeqRef.current) return
       setError(errorText(e))
     } finally {
-      setBusy(false)
+      if (seq === openSeqRef.current) setBusy(false)
     }
   }
 
@@ -166,7 +170,15 @@ export function SmbBrowser({ onPick, onCancel }: { onPick(path: string, mode: 'o
       </div>
       {error && <div className="form-error">{error}</div>}
       <div className="row gap wrap">
-        <button className="btn" onClick={() => (setLogin(null), setError(''))}>
+        <button
+          className="btn"
+          onClick={() => {
+            openSeqRef.current++
+            setBusy(false)
+            setLogin(null)
+            setError('')
+          }}
+        >
           Back
         </button>
         {!hasSyncFile && (

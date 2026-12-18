@@ -39,6 +39,10 @@ export interface FileSource {
 
 export const DRAG_MIME = 'application/x-sshbar-files'
 
+// Internal pane drags are authenticated with an in-memory payload so external web pages
+// dropped onto the window cannot forge application/x-sshbar-files paths.
+let activeDrag: { token: string; from: 'local' | 'remote'; paths: string[] } | null = null
+
 type SortKey = 'name' | 'size' | 'mtime'
 
 function isDir(e: FileEntry): boolean {
@@ -81,23 +85,34 @@ export function FilePane({
   const [dragOver, setDragOver] = useState(false)
   const listRef = useRef<HTMLDivElement>(null)
   const pathRef = useRef<string>('')
+  const loadSeqRef = useRef(0)
 
   const load = useCallback(
     async (path: string, keepSelection = false) => {
+      const seq = ++loadSeqRef.current
       setLoading(true)
       setError('')
       try {
         const l = await source.list(path)
+        if (seq !== loadSeqRef.current) return
         pathRef.current = l.path
         setListing(l)
         setPathInput(l.path)
         onListing(l)
-        if (!keepSelection) setSelected(new Set())
+        if (!keepSelection) {
+          setSelected(new Set())
+          setAnchor(null)
+        } else {
+          const valid = new Set(l.entries.map((e) => e.path))
+          setSelected((prev) => new Set([...prev].filter((p) => valid.has(p))))
+          setAnchor((prev) => (prev && valid.has(prev) ? prev : null))
+        }
       } catch (e) {
+        if (seq !== loadSeqRef.current) return
         setError(errorText(e))
         setPathInput(pathRef.current)
       } finally {
-        setLoading(false)
+        if (seq === loadSeqRef.current) setLoading(false)
       }
     },
     [source, onListing]
@@ -129,14 +144,20 @@ export function FilePane({
   }, [listing, showHidden, sort])
 
   const selectedEntries = entries.filter((e) => selected.has(e.path))
+  const visibleSelectedPaths = selectedEntries.map((e) => e.path)
 
   const clickRow = (e: React.MouseEvent, entry: FileEntry): void => {
-    const next = new Set(e.ctrlKey || e.metaKey ? selected : [])
+    const next = new Set(e.ctrlKey || e.metaKey ? visibleSelectedPaths : [])
     if (e.shiftKey && anchor) {
       const a = entries.findIndex((x) => x.path === anchor)
       const b = entries.findIndex((x) => x.path === entry.path)
-      const [lo, hi] = a < b ? [a, b] : [b, a]
-      for (let i = lo; i <= hi; i++) next.add(entries[i].path)
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a]
+        for (let i = lo; i <= hi; i++) next.add(entries[i].path)
+      } else {
+        next.add(entry.path)
+        setAnchor(entry.path)
+      }
     } else if ((e.ctrlKey || e.metaKey) && selected.has(entry.path)) {
       next.delete(entry.path)
     } else {
@@ -147,21 +168,22 @@ export function FilePane({
   }
 
   const activate = (entry: FileEntry): void => {
+    if (disabled) return
     if (isDir(entry)) void load(entry.path)
     else source.open(entry)
   }
 
   const goUp = (): void => {
-    if (listing?.parent) void load(listing.parent)
+    if (!disabled && listing?.parent) void load(listing.parent)
   }
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if ((e.target as HTMLElement).tagName === 'INPUT') return
+    if (disabled || (e.target as HTMLElement).tagName === 'INPUT') return
     if (e.key === 'Backspace') {
       e.preventDefault()
       goUp()
-    } else if (e.key === 'Delete' && selected.size) {
-      setDialog({ kind: 'delete', paths: [...selected] })
+    } else if (e.key === 'Delete' && visibleSelectedPaths.length) {
+      setDialog({ kind: 'delete', paths: visibleSelectedPaths })
     } else if (e.key === 'F2' && selectedEntries.length === 1) {
       setDialog({ kind: 'rename', entry: selectedEntries[0] })
     } else if (e.key === 'Enter' && selectedEntries.length === 1) {
@@ -184,15 +206,22 @@ export function FilePane({
 
   // ----- drag & drop -----
   const onDragStart = (e: DragEvent, entry: FileEntry): void => {
-    const paths = selected.has(entry.path) ? [...selected] : [entry.path]
+    const paths = selected.has(entry.path) ? visibleSelectedPaths : [entry.path]
     if (!selected.has(entry.path)) setSelected(new Set([entry.path]))
-    e.dataTransfer.setData(DRAG_MIME, JSON.stringify({ from: source.kind, paths }))
+    const token = crypto.randomUUID()
+    activeDrag = { token, from: source.kind, paths }
+    e.dataTransfer.setData(DRAG_MIME, token)
     e.dataTransfer.effectAllowed = 'copy'
   }
 
+  const onDragEnd = (): void => {
+    activeDrag = null
+  }
+
   const onDragOver = (e: DragEvent): void => {
+    if (disabled) return
     const types = e.dataTransfer.types
-    const internal = types.includes(DRAG_MIME)
+    const internal = types.includes(DRAG_MIME) && activeDrag !== null && activeDrag.from !== source.kind
     const osFiles = types.includes('Files') && !!onDropFromOs
     if (internal || osFiles) {
       e.preventDefault()
@@ -204,11 +233,12 @@ export function FilePane({
   const onDrop = (e: DragEvent): void => {
     e.preventDefault()
     setDragOver(false)
-    const raw = e.dataTransfer.getData(DRAG_MIME)
-    if (raw) {
-      const data = JSON.parse(raw) as { from: string; paths: string[] }
-      // dropping onto the pane it came from does nothing
-      if (data.from !== source.kind) onDropFromPane(data.paths)
+    if (disabled) return
+    const token = e.dataTransfer.getData(DRAG_MIME)
+    if (token) {
+      const drag = activeDrag
+      activeDrag = null
+      if (drag && drag.token === token && drag.from !== source.kind) onDropFromPane(drag.paths)
       return
     }
     if (onDropFromOs && e.dataTransfer.files.length) {
@@ -239,23 +269,33 @@ export function FilePane({
           {source.title}
         </div>
         <div className="fp-tools">
-          <button className="icon-btn" title="Up (Backspace)" onClick={goUp} disabled={!listing?.parent}>
+          <button className="icon-btn" title="Up (Backspace)" onClick={goUp} disabled={disabled || !listing?.parent}>
             <ArrowUp size={15} />
           </button>
-          <button className="icon-btn" title="Home" onClick={() => source.home().then((h) => load(h))}>
+          <button
+            className="icon-btn"
+            title="Home"
+            disabled={disabled}
+            onClick={() =>
+              void source
+                .home()
+                .then((h) => load(h))
+                .catch((e) => setError(errorText(e)))
+            }
+          >
             <House size={15} />
           </button>
-          <button className="icon-btn" title="Refresh" onClick={() => listing && load(listing.path, true)}>
+          <button className="icon-btn" title="Refresh" disabled={disabled || !listing} onClick={() => listing && load(listing.path, true)}>
             <RefreshCw size={15} className={loading ? 'spin' : ''} />
           </button>
-          <button className="icon-btn" title="New folder" onClick={() => setDialog({ kind: 'mkdir' })} disabled={!listing}>
+          <button className="icon-btn" title="New folder" onClick={() => setDialog({ kind: 'mkdir' })} disabled={disabled || !listing}>
             <FolderPlus size={15} />
           </button>
           <button
             className="icon-btn"
             title="Rename (F2)"
             onClick={() => selectedEntries.length === 1 && setDialog({ kind: 'rename', entry: selectedEntries[0] })}
-            disabled={selectedEntries.length !== 1}
+            disabled={disabled || selectedEntries.length !== 1}
           >
             <Pencil size={15} />
           </button>
@@ -272,15 +312,15 @@ export function FilePane({
           <button
             className="icon-btn danger"
             title={source.kind === 'local' ? 'Move to trash (Del)' : 'Delete (Del)'}
-            onClick={() => setDialog({ kind: 'delete', paths: [...selected] })}
-            disabled={!selected.size}
+            onClick={() => setDialog({ kind: 'delete', paths: visibleSelectedPaths })}
+            disabled={disabled || !visibleSelectedPaths.length}
           >
             <Trash size={15} />
           </button>
           <button className="icon-btn" title={showHidden ? 'Hide hidden files' : 'Show hidden files'} onClick={() => setShowHidden(!showHidden)}>
             {showHidden ? <Eye size={15} /> : <EyeOff size={15} />}
           </button>
-          <button className="btn sm primary" disabled={!selected.size} onClick={() => onTransfer([...selected])} title={transferLabel}>
+          <button className="btn sm primary" disabled={disabled || !visibleSelectedPaths.length} onClick={() => onTransfer(visibleSelectedPaths)} title={transferLabel}>
             {source.kind === 'local' ? <Upload size={13} /> : <Download size={13} />}
             {transferLabel}
           </button>
@@ -325,8 +365,9 @@ export function FilePane({
             className={`fp-row ${selected.has(entry.path) ? 'sel' : ''}`}
             onClick={(e) => clickRow(e, entry)}
             onDoubleClick={() => activate(entry)}
-            draggable
+            draggable={!disabled}
             onDragStart={(e) => onDragStart(e, entry)}
+            onDragEnd={onDragEnd}
           >
             <span className="c-name" title={entry.name}>
               {isDir(entry) ? (
@@ -347,7 +388,7 @@ export function FilePane({
       </div>
       <div className="fp-foot muted small">
         {listing ? `${entries.length} items` : ''}
-        {selected.size ? ` · ${selected.size} selected (${bytes(selectedEntries.reduce((a, e) => a + (isDir(e) ? 0 : e.size), 0))})` : ''}
+        {visibleSelectedPaths.length ? ` · ${visibleSelectedPaths.length} selected (${bytes(selectedEntries.reduce((a, e) => a + (isDir(e) ? 0 : e.size), 0))})` : ''}
         {source.kind === 'remote' && onDropFromOs ? ' · drop files here to upload' : ''}
       </div>
 

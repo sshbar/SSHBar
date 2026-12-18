@@ -195,7 +195,10 @@ export const useStore = create<State>((set, get) => ({
     })
     api.prompts.onCancel((id) => set({ prompts: get().prompts.filter((p) => p.id !== id) }))
 
-    api.sftp.onTransfer((t) => set({ transfers: { ...get().transfers, [t.id]: t } }))
+    api.sftp.onTransfer((t) => {
+      if (!get().sessions[t.sessionId]) return
+      set({ transfers: { ...get().transfers, [t.id]: t } })
+    })
     api.sftp.onEdit((ev) => {
       if (ev.state === 'opened') get().toast('info', `Opened ${ev.name}. Each time you save it in your editor, it's uploaded to the server.`)
       else if (ev.state === 'saved') get().toast('success', `Saved ${ev.name} to the server`)
@@ -216,23 +219,26 @@ export const useStore = create<State>((set, get) => ({
   async connect(hostId) {
     const host = get().hosts.find((h) => h.id === hostId)
     if (!host) return
+    const id = crypto.randomUUID()
+    const s: SessionState = {
+      id,
+      hostId,
+      label: host.label,
+      subtitle: `${host.username ? host.username + '@' : ''}${host.hostname}`,
+      status: 'connecting',
+      cpuHistory: [],
+      netHistory: [],
+      view: 'terminal',
+      filesOpened: false,
+      desktopOpened: false,
+      forwards: []
+    }
+    // Insert the session BEFORE api.ssh.open so immediate startup events (e.g. missing jump host, ECONNREFUSED) are never dropped.
+    set({ sessions: { ...get().sessions, [id]: s }, tabs: [...get().tabs, id], active: id })
     try {
-      const id = await api.ssh.open(hostId, 120, 32)
-      const s: SessionState = {
-        id,
-        hostId,
-        label: host.label,
-        subtitle: `${host.username ? host.username + '@' : ''}${host.hostname}`,
-        status: 'connecting',
-        cpuHistory: [],
-        netHistory: [],
-        view: 'terminal',
-        filesOpened: false,
-        desktopOpened: false,
-        forwards: []
-      }
-      set({ sessions: { ...get().sessions, [id]: s }, tabs: [...get().tabs, id], active: id })
+      await api.ssh.open(hostId, 120, 32, id)
     } catch (e) {
+      get().closeTab(id)
       get().toast('error', errorText(e))
     }
   },
@@ -296,7 +302,8 @@ export const useStore = create<State>((set, get) => ({
     const transfers = Object.fromEntries(Object.entries(get().transfers).filter(([, t]) => t.sessionId !== sessionId))
     let active = get().active
     if (active === sessionId) active = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? 'hosts'
-    set({ tabs: nextTabs, sessions, active, transfers })
+    const palette = get().palette === sessionId ? null : get().palette
+    set({ tabs: nextTabs, sessions, active, transfers, palette })
   },
 
   requestClose(sessionId, action) {

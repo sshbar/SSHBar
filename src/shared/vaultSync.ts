@@ -74,8 +74,27 @@ export function newKdf(N = 2 ** 17): KdfParams {
   return { name: 'scrypt', N, r: 8, p: 1, salt: toB64(globalThis.crypto.getRandomValues(new Uint8Array(16))) }
 }
 
+export const MAX_SCRYPT_MEM_BYTES = 512 * 1024 * 1024
+
 export function checkKdf(kdf: KdfParams): void {
-  if (kdf.name !== 'scrypt' || !Number.isInteger(kdf.N) || kdf.N < 2 ** 14 || kdf.N > 2 ** 22 || kdf.r < 1 || kdf.r > 32 || kdf.p < 1 || kdf.p > 16) {
+  if (
+    !kdf ||
+    typeof kdf !== 'object' ||
+    kdf.name !== 'scrypt' ||
+    !Number.isInteger(kdf.N) ||
+    kdf.N < 2 ** 14 ||
+    kdf.N > 2 ** 22 ||
+    (kdf.N & (kdf.N - 1)) !== 0 ||
+    !Number.isInteger(kdf.r) ||
+    kdf.r < 1 ||
+    kdf.r > 32 ||
+    !Number.isInteger(kdf.p) ||
+    kdf.p < 1 ||
+    kdf.p > 16 ||
+    typeof kdf.salt !== 'string' ||
+    !kdf.salt ||
+    128 * kdf.N * kdf.r > MAX_SCRYPT_MEM_BYTES
+  ) {
     throw new Error('Unsupported key derivation parameters in the sync file')
   }
 }
@@ -92,15 +111,61 @@ export function parseEnvelope(text: string): VaultEnvelope {
   } catch {
     throw new Error('This is not an SSHbar sync file (invalid JSON)')
   }
-  if (e?.format !== VAULT_FORMAT && !LEGACY_FORMATS.includes(e?.format)) throw new Error('This is not an SSHbar sync file')
+  if (!e || typeof e !== 'object') throw new Error('This is not an SSHbar sync file')
+  if (e.format !== VAULT_FORMAT && !LEGACY_FORMATS.includes(e.format)) throw new Error('This is not an SSHbar sync file')
   if (e.version !== 1) throw new Error(`Unsupported sync file version ${String(e.version)} — update SSHbar`)
-  if (e.cipher?.name !== 'aes-256-gcm' || !e.cipher.iv || !e.tag || typeof e.data !== 'string') throw new Error('The sync file is damaged')
+  if (!e.kdf || typeof e.kdf !== 'object') throw new Error('The sync file is damaged')
+  if (e.cipher?.name !== 'aes-256-gcm' || typeof e.cipher.iv !== 'string' || !e.cipher.iv || typeof e.tag !== 'string' || !e.tag || typeof e.data !== 'string') {
+    throw new Error('The sync file is damaged')
+  }
   return e
 }
 
-export function normalizePayload(raw: Partial<VaultPayload>): VaultPayload {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+function sanitizeTombstones(v: unknown): Record<string, number> {
+  const out: Record<string, number> = Object.create(null)
+  if (!isPlainObject(v)) return out
+  for (const [k, at] of Object.entries(v)) {
+    if (typeof at === 'number' && Number.isFinite(at)) out[k] = at
+  }
+  return out
+}
+
+function sanitizeHostSecretsMap(v: unknown): Record<string, HostSecrets> {
+  const out: Record<string, HostSecrets> = Object.create(null)
+  if (!isPlainObject(v)) return out
+  for (const [id, entry] of Object.entries(v)) {
+    if (!isPlainObject(entry)) continue
+    const clean: HostSecrets = {}
+    for (const k of KINDS) {
+      if (typeof entry[k] === 'string' && entry[k]) clean[k] = entry[k]
+    }
+    if (Object.keys(clean).length) out[id] = clean
+  }
+  return out
+}
+
+function sanitizePassSecretsMap(v: unknown): Record<string, PassSecret> {
+  const out: Record<string, PassSecret> = Object.create(null)
+  if (!isPlainObject(v)) return out
+  for (const [ref, entry] of Object.entries(v)) {
+    if (!isPlainObject(entry)) continue
+    const clean: PassSecret = {}
+    if (typeof entry.password === 'string' && entry.password) clean.password = entry.password
+    if (typeof entry.privateKey === 'string' && entry.privateKey) clean.privateKey = entry.privateKey
+    if (typeof entry.passphrase === 'string' && entry.passphrase) clean.passphrase = entry.passphrase
+    if (Object.keys(clean).length) out[ref] = clean
+  }
+  return out
+}
+
+export function normalizePayload(raw: Partial<VaultPayload> | null | undefined): VaultPayload {
+  const r = isPlainObject(raw) ? (raw as Partial<VaultPayload>) : {}
   const hosts: Host[] = []
-  for (const h of Array.isArray(raw.hosts) ? raw.hosts : []) {
+  for (const h of Array.isArray(r.hosts) ? r.hosts : []) {
     try {
       hosts.push(sanitizeHost(h))
     } catch {
@@ -108,23 +173,22 @@ export function normalizePayload(raw: Partial<VaultPayload>): VaultPayload {
     }
   }
   const snippets: Snippet[] = []
-  for (const s of Array.isArray(raw.snippets) ? raw.snippets : []) {
+  for (const s of Array.isArray(r.snippets) ? r.snippets : []) {
     try {
       snippets.push(sanitizeSnippet(s))
     } catch {
       /* skip */
     }
   }
-  const obj = <T>(v: unknown): T => (v && typeof v === 'object' ? (v as T) : ({} as T))
   return {
     v: 1,
-    at: Number(raw.at) || 0,
+    at: Number.isFinite(Number(r.at)) ? Number(r.at) : 0,
     hosts,
-    deleted: obj(raw.deleted),
-    secrets: obj(raw.secrets),
+    deleted: sanitizeTombstones(r.deleted),
+    secrets: sanitizeHostSecretsMap(r.secrets),
     snippets,
-    snippetsDeleted: obj(raw.snippetsDeleted),
-    passSecrets: obj(raw.passSecrets)
+    snippetsDeleted: sanitizeTombstones(r.snippetsDeleted),
+    passSecrets: sanitizePassSecretsMap(r.passSecrets)
   }
 }
 

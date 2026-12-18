@@ -78,12 +78,14 @@ export function streamFor(target: DesktopTarget): { stream: StreamTarget; ticket
 export async function connectDesktop(
   sessionId: string,
   target: DesktopTarget,
-  screen: HTMLElement
+  screen: HTMLElement,
+  onRfb?: (rfb: RFB, channel: StreamChannel) => void
 ): Promise<{ rfb: RFB; channel: StreamChannel }> {
   const { default: RFBClass } = await import('@novnc/novnc') // loaded on first use
   const { stream, ticket } = streamFor(target)
   const channel = new StreamChannel(crypto.randomUUID())
   const rfb = new RFBClass(screen, channel, { shared: true, credentials: ticket ? { password: ticket } : undefined })
+  onRfb?.(rfb, channel)
   try {
     await api.streams.open(sessionId, channel.streamId, stream)
   } catch (e) {

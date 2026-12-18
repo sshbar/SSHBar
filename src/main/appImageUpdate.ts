@@ -2,7 +2,7 @@
 // old AppImage next to it, so the app does it itself: fetch the new AppImage into the same folder,
 // check it against the release's SHA256SUMS.txt, and put it where the old one was.
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, promises as fs } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { RELEASES_REPO, parseVersion } from '../shared/updateCheck'
@@ -69,10 +69,10 @@ export async function installAppImageUpdate(o: AppImageUpdate): Promise<string> 
 
   // download into the same folder, so the final rename can't fail halfway or cross filesystems
   const dir = dirname(o.current)
-  const part = join(dir, `.${name}.download`)
+  const part = join(dir, `.${name}.${randomBytes(6).toString('hex')}.download`)
   let fh: fs.FileHandle
   try {
-    fh = await fs.open(part, 'w', 0o755)
+    fh = await fs.open(part, 'wx', 0o755)
   } catch (e) {
     throw new Error(`Can't write to ${dir} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}). Download the new version from the release page instead.`)
   }

@@ -43,8 +43,15 @@ export function SettingsView() {
       setPp(st)
       if (st.loggedIn) {
         setVaults(await api.protonPass.vaults().catch(() => null))
-        setAgent(await api.protonPass.agentStatus())
+        setAgent(await api.protonPass.agentStatus().catch(() => null))
+      } else {
+        setVaults(null)
+        setAgent(null)
       }
+    } catch (e) {
+      setPp({ installed: false, loggedIn: false, error: errorText(e) })
+      setVaults(null)
+      setAgent(null)
     } finally {
       setPpLoading(false)
     }
@@ -88,6 +95,8 @@ export function SettingsView() {
     try {
       const r = await api.protonPass.sync()
       toast(r.ok ? 'success' : 'error', r.ok ? `${r.message} (↓${r.pulled} ↑${r.pushed})` : r.message)
+    } catch (e) {
+      toast('error', errorText(e))
     } finally {
       setSyncBusy(false)
     }
@@ -147,7 +156,7 @@ export function SettingsView() {
               ) : (
                 <>
                   <CircleX size={15} className="err-text" /> Proton Pass CLI not found. Install <code>pass-cli</code> (see{' '}
-                  <a href="#" onClick={() => void api.openExternal('https://proton.me/pass')}>
+                  <a href="#" onClick={(e) => (e.preventDefault(), void api.openExternal('https://proton.me/pass'))}>
                     proton.me/pass
                   </a>
                   ) or set its full path above.
@@ -402,7 +411,15 @@ export function SettingsView() {
       {api.platform !== 'android' && (
         <Section title="Backup" desc="Export or import your host list as JSON. Exports never include passwords or keys.">
           <div className="row gap">
-            <button className="btn" onClick={() => api.hosts.exportJson().then((ok) => ok && toast('success', 'Hosts exported'))}>
+            <button
+              className="btn"
+              onClick={() =>
+                api.hosts
+                  .exportJson()
+                  .then((ok) => ok && toast('success', 'Hosts exported'))
+                  .catch((e) => toast('error', errorText(e)))
+              }
+            >
               <Download size={14} /> Export hosts
             </button>
             <button

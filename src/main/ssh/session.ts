@@ -40,6 +40,30 @@ const HANDSHAKE_TIMEOUT_MS = 20_000
 const MAX_TRIES = 3
 const MAX_HOPS = 8
 const TUNNEL_TIMEOUT_MS = 20_000
+const MAX_KEY_FILE_BYTES = 1024 * 1024
+const DEFAULT_HOST_KEY_ALGOS = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521',
+  'rsa-sha2-512',
+  'rsa-sha2-256',
+  'ssh-rsa'
+] as const
+
+function preferredHostKeyAlgos(knownTypes: string[]): string[] | undefined {
+  if (!knownTypes.length) return undefined
+  const preferred: string[] = []
+  for (const t of knownTypes) {
+    if (t === 'ssh-rsa') {
+      for (const a of ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa']) if (!preferred.includes(a)) preferred.push(a)
+    } else if (!preferred.includes(t)) {
+      preferred.push(t)
+    }
+  }
+  for (const a of DEFAULT_HOST_KEY_ALGOS) if (!preferred.includes(a)) preferred.push(a)
+  return preferred
+}
 
 export function expandHome(p: string): string {
   if (p === '~') return homedir()
@@ -77,8 +101,12 @@ export class SshSession {
   private agentForSharing?: string
   /** The session got as far as a working shell (so a later drop is worth reconnecting). */
   private wasConnected = false
+  /** Transport authenticated (true for jump hosts as well, so multi-hop disconnects propagate). */
+  private established = false
   /** The remote shell reported its exit status: it ended on purpose (`exit`, logout). */
   private shellExited = false
+  /** Set when handshake() is active so host-key/auth timers can abort it cleanly. */
+  private abortHandshake?: (err: Error) => void
 
   constructor(
     readonly id: string,
@@ -111,16 +139,23 @@ export class SshSession {
     try {
       if (this.host.forwardAgent) {
         this.agentForSharing = await this.deps.agentSocket({ ...this.host, auth: { ...this.host.auth, agent: this.host.auth.method === 'agent' ? this.host.auth.agent : 'system' } })
+        if (this.closed) throw new CancelledError()
         if (!this.agentForSharing) this.notice('Agent forwarding is on for this host, but no SSH agent is running on this computer.')
       }
       await this.establish(new Set())
+      if (this.closed) throw new CancelledError()
       if (!this.sizeSet) this.size = { cols, rows }
       await this.openShell(this.size.cols, this.size.rows)
+      if (this.closed) throw new CancelledError()
       this.setStatus('connected')
       this.wasConnected = true
       this.startStats()
-      for (const f of this.host.forwards.filter((x) => x.autoStart)) void this.startForward(f)
+      for (const f of this.host.forwards.filter((x) => x.autoStart)) void this.startForward(f).catch(() => undefined)
     } catch (e) {
+      if (this.closed) {
+        this.teardown()
+        return
+      }
       const msg = e instanceof CancelledError ? 'Connection cancelled' : this.lastError || (e as Error).message
       this.fail(msg)
     }
@@ -132,6 +167,7 @@ export class SshSession {
    * Jump hosts only ever get this transport — never a shell or stats channel.
    */
   async establish(chain: Set<string>): Promise<void> {
+    if (this.closed) throw new CancelledError()
     chain.add(this.host.id)
     if (!this.username) {
       const res = await this.ask({
@@ -142,8 +178,9 @@ export class SshSession {
         allowRemember: true,
         rememberLabel: 'Save this username for the host'
       })
-      if (!res.ok || !res.values?.[0]) throw new CancelledError()
-      this.username = res.values[0].trim()
+      const user = res.values?.[0]?.trim() ?? ''
+      if (!res.ok || !user) throw new CancelledError()
+      this.username = user
       this.saveUsernameAfterAuth = Boolean(res.remember)
     }
 
@@ -157,18 +194,31 @@ export class SshSession {
       try {
         await this.jump.establish(chain)
       } catch (e) {
+        this.jump.close('Jump failed')
         if (e instanceof CancelledError) throw e
         throw new Error(`Jump host ${jumpHost.label}: ${(e as Error).message}`)
       }
       if (this.closed) throw new CancelledError()
       this.setStatus('connecting', `Connecting to ${this.host.hostname}:${this.host.port} via ${jumpHost.label}…`)
-      this.sock = await this.jump.forwardOut(this.host.hostname, this.host.port)
+      const ch = await this.jump.forwardOut(this.host.hostname, this.host.port)
+      if (this.closed) {
+        ch.destroy()
+        throw new CancelledError()
+      }
+      this.sock = ch
     } else {
       this.setStatus('connecting', `Connecting to ${this.host.hostname}:${this.host.port}…`)
-      this.sock = await this.openSocket()
+      const sock = await this.openSocket()
+      if (this.closed) {
+        sock.destroy()
+        throw new CancelledError()
+      }
+      this.sock = sock
     }
 
     await this.handshake()
+    if (this.closed) throw new CancelledError()
+    this.established = true
     for (const r of this.pendingRemember.splice(0)) {
       await this.deps.remember(this.host, r.kind, r.value).catch(() => undefined)
     }
@@ -179,7 +229,7 @@ export class SshSession {
   private onJumpEvent(jumpHost: Host, ev: SessionEvent): void {
     if (ev.type === 'status' && (ev.status === 'connecting' || ev.status === 'authenticating')) {
       this.setStatus(ev.status, `${jumpHost.label}: ${ev.message ?? ''}`)
-    } else if (ev.type === 'closed' && !this.closed && this.status === 'connected') {
+    } else if (ev.type === 'closed' && !this.closed && (this.status === 'connected' || this.established)) {
       // everything tunnelled through the jump host is gone with it
       this.close(`Jump host ${jumpHost.label} disconnected${ev.reason ? `: ${ev.reason}` : ''}`, true)
     }
@@ -188,9 +238,19 @@ export class SshSession {
   /** Open a direct-tcpip channel from this (already authenticated) host to another address. */
   forwardOut(host: string, port: number): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${this.host.label} timed out reaching ${host}:${port}`)), TUNNEL_TIMEOUT_MS)
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        reject(new Error(`${this.host.label} timed out reaching ${host}:${port}`))
+      }, TUNNEL_TIMEOUT_MS)
       this.client.forwardOut('127.0.0.1', 0, host, port, (err, ch) => {
         clearTimeout(timer)
+        if (settled) {
+          ch?.destroy()
+          return
+        }
+        settled = true
         if (!err) return resolve(ch)
         const hint = /prohibited/i.test(err.message) ? ' (TCP forwarding is disabled on that server: AllowTcpForwarding)' : ''
         reject(new Error(`${this.host.label} could not reach ${host}:${port}: ${err.message}${hint}`))
@@ -235,20 +295,29 @@ export class SshSession {
     })
   }
 
+  private armHandshakeTimer(): void {
+    this.clearHandshakeTimer()
+    if (!this.abortHandshake || this.closed) return
+    this.handshakeTimer = setTimeout(() => {
+      this.abortHandshake?.(new Error('The server did not complete the SSH handshake in time'))
+      this.client.end()
+      this.sock?.destroy()
+    }, HANDSHAKE_TIMEOUT_MS)
+  }
+
   private handshake(): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false
       const done = (err?: Error): void => {
         if (settled) return
         settled = true
+        this.abortHandshake = undefined
         this.clearHandshakeTimer()
         if (err) reject(err)
         else resolve()
       }
-      this.handshakeTimer = setTimeout(() => {
-        done(new Error('The server did not complete the SSH handshake in time'))
-        this.client.end()
-      }, HANDSHAKE_TIMEOUT_MS)
+      this.abortHandshake = done
+      this.armHandshakeTimer()
 
       this.client.once('ready', () => done())
       this.client.on('error', (err: Error & { level?: string }) => {
@@ -267,9 +336,11 @@ export class SshSession {
         this.deps.emit({ type: 'data', sessionId: this.id, data: new TextEncoder().encode(msg.replace(/\r?\n/g, '\r\n')) })
       })
 
+      const serverHostKey = preferredHostKeyAlgos(this.deps.knownHosts.knownKeyTypes(this.host.hostname, this.host.port))
       this.client.connect({
         sock: this.sock,
         username: this.username,
+        ...(serverHostKey ? { algorithms: { serverHostKey: serverHostKey as never } } : {}),
         // Only makes the agent available; it's requested for the shell alone (see openShell).
         ...(this.agentForSharing ? { agent: this.agentForSharing } : {}),
         readyTimeout: 10 * 60_000, // our own timers handle network stalls; this only bounds human prompts
@@ -284,7 +355,10 @@ export class SshSession {
         authHandler: (methodsLeft, partialSuccess, next) => {
           this.setStatus('authenticating', 'Authenticating…')
           this.nextAuth(methodsLeft, partialSuccess).then(
-            (m) => next(m as AnyAuthMethod),
+            (m) => {
+              this.armHandshakeTimer()
+              next(m as AnyAuthMethod)
+            },
             (e) => {
               this.lastError = e instanceof CancelledError ? 'Authentication cancelled' : (e as Error).message
               next(false as unknown as AnyAuthMethod)
@@ -313,10 +387,7 @@ export class SshSession {
     if (!res.ok) throw new CancelledError()
     if (res.remember) await this.deps.knownHosts.trust(hostname, port, key)
     // restart the stall timer now that the user has answered
-    this.handshakeTimer = setTimeout(() => {
-      this.lastError = 'The server did not complete the SSH handshake in time'
-      this.client.end()
-    }, HANDSHAKE_TIMEOUT_MS)
+    this.armHandshakeTimer()
     return true
   }
 
@@ -326,9 +397,13 @@ export class SshSession {
   private triedAgent = false
   private passwordTries = 0
   private kbdTries = 0
+  private kbdCancelled = false
+  private partialAuth = false
   private passwordUsed?: string
 
-  private async nextAuth(methodsLeft: string[] | null, _partialSuccess: boolean | null): Promise<AnyAuthMethod | false> {
+  private async nextAuth(methodsLeft: string[] | null, partialSuccess: boolean | null): Promise<AnyAuthMethod | false> {
+    if (this.kbdCancelled) throw new CancelledError()
+    if (partialSuccess) this.partialAuth = true
     const can = (m: string): boolean => !methodsLeft || methodsLeft.includes(m)
     const username = this.username
     const auth = this.host.auth
@@ -347,8 +422,8 @@ export class SshSession {
     }
 
     // Like OpenSSH: if the key/agent was rejected, fall back to asking for a password.
-    const keyFailed = (auth.method === 'key' && this.triedKey) || (auth.method === 'agent' && this.triedAgent)
-    if ((auth.method === 'password' || keyFailed) && can('password') && this.passwordTries < MAX_TRIES) {
+    const keyFailed = !this.partialAuth && ((auth.method === 'key' && this.triedKey) || (auth.method === 'agent' && this.triedAgent))
+    if ((auth.method === 'password' || keyFailed || this.partialAuth) && can('password') && this.passwordTries < MAX_TRIES) {
       const note = keyFailed && this.passwordTries === 0 ? 'The server did not accept the SSH key. You can log in with a password instead.' : undefined
       const pw = await this.getPassword(this.passwordTries > 0 || keyFailed, note)
       this.passwordTries++
@@ -358,11 +433,24 @@ export class SshSession {
 
     if (can('keyboard-interactive') && this.kbdTries < MAX_TRIES) {
       this.kbdTries++
+      const allowStoredPw = !this.partialAuth && !(this.passwordTries > 0 && can('password'))
       return {
         type: 'keyboard-interactive',
         username,
         prompt: (_name: string, instructions: string, _lang: string, prompts: Prompt[], finish: (answers: string[]) => void) => {
-          this.answerKeyboardInteractive(instructions, prompts).then(finish, () => finish([]))
+          this.answerKeyboardInteractive(instructions, prompts, allowStoredPw).then(
+            (ans) => {
+              this.armHandshakeTimer()
+              finish(ans)
+            },
+            (e) => {
+              if (e instanceof CancelledError) {
+                this.kbdCancelled = true
+                this.lastError = 'Authentication cancelled'
+              }
+              finish([])
+            }
+          )
         }
       }
     }
@@ -373,15 +461,17 @@ export class SshSession {
     throw new Error(`The server does not accept this authentication method (offers: ${(methodsLeft ?? []).join(', ') || 'none'})`)
   }
 
-  private async answerKeyboardInteractive(instructions: string, prompts: Prompt[]): Promise<string[]> {
+  private async answerKeyboardInteractive(instructions: string, prompts: Prompt[], allowStoredPw: boolean): Promise<string[]> {
     if (prompts.length === 0) return []
     // A single hidden "Password:" prompt can be answered with the stored password, once.
     if (
+      allowStoredPw &&
       this.host.auth.method === 'password' &&
       this.kbdTries === 1 &&
       prompts.length === 1 &&
       !prompts[0].echo &&
-      /password/i.test(prompts[0].prompt)
+      /password/i.test(prompts[0].prompt) &&
+      !/one[- ]time|otp|2fa|token|code|verification/i.test(prompts[0].prompt)
     ) {
       const pw = this.passwordUsed ?? (await this.getPassword(false))
       return [pw]
@@ -435,7 +525,11 @@ export class SshSession {
     if (ref.source === 'file') {
       if (!ref.path) throw new Error('No private key file selected for this host')
       try {
-        key = await fs.readFile(expandHome(ref.path))
+        const keyPath = expandHome(ref.path)
+        const st = await fs.stat(keyPath)
+        if (!st.isFile()) throw new Error('Not a regular file')
+        if (st.size > MAX_KEY_FILE_BYTES) throw new Error('Key file is too large')
+        key = await fs.readFile(keyPath)
       } catch (e) {
         throw new Error(`Cannot read key file ${ref.path}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`)
       }
@@ -552,7 +646,12 @@ export class SshSession {
     const interval = this.deps.settings().statsIntervalSec
     this.client.exec(statsCommand(interval), (err, stream) => {
       if (err || this.closed) {
-        this.deps.emit({ type: 'stats', sessionId: this.id, stats: { at: Date.now(), disks: [], supported: false } })
+        try {
+          stream?.close()
+        } catch {
+          /* ignore */
+        }
+        if (!this.closed) this.deps.emit({ type: 'stats', sessionId: this.id, stats: { at: Date.now(), disks: [], supported: false } })
         return
       }
       this.statsChannel = stream

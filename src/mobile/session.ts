@@ -72,18 +72,25 @@ export class MobileSession {
     this.size = { cols, rows }
     try {
       await this.establish(new Set())
+      if (this.closed) throw new CancelledError()
       await Native.sshShell({ id: this.nativeId, cols: this.size.cols, rows: this.size.rows })
+      if (this.closed) throw new CancelledError()
       this.shellOpen = true
       this.setStatus('connected')
       this.wasConnected = true
       this.startStats()
     } catch (e) {
+      if (this.closed) {
+        this.closeNative()
+        return
+      }
       this.fail(e instanceof CancelledError ? 'Connection cancelled' : nativeError(e).message)
     }
   }
 
   /** Transport + auth for this host, through its jump host chain if configured. */
   async establish(chain: Set<string>): Promise<void> {
+    if (this.closed) throw new CancelledError()
     chain.add(this.host.id)
     if (!this.username) {
       const res = await this.ask({
@@ -94,8 +101,9 @@ export class MobileSession {
         allowRemember: true,
         rememberLabel: 'Save this username for the host'
       })
-      if (!res.ok || !res.values?.[0]) throw new CancelledError()
-      this.username = res.values[0].trim()
+      const user = res.values?.[0]?.trim() ?? ''
+      if (!res.ok || !user) throw new CancelledError()
+      this.username = user
       this.saveUsernameAfterAuth = Boolean(res.remember)
     }
 
@@ -111,19 +119,31 @@ export class MobileSession {
       try {
         await jump.establish(chain)
       } catch (e) {
+        jump.closeNative()
         if (e instanceof CancelledError) throw e
         throw new Error(`Jump host ${jumpHost.label}: ${nativeError(e).message}`)
       }
+      if (this.closed) throw new CancelledError()
       viaId = jumpNativeId
       this.setStatus('connecting', `Connecting to ${this.host.hostname}:${this.host.port} via ${jumpHost.label}…`)
     } else {
       this.setStatus('connecting', `Connecting to ${this.host.hostname}:${this.host.port}…`)
     }
 
-    const hk = await Native.sshOpen({ id: this.nativeId, host: this.host.hostname, port: this.host.port, viaId })
+    const knownKeyTypes = this.deps.knownHosts.knownKeyTypes(this.host.hostname, this.host.port)
+    const hk = await Native.sshOpen({
+      id: this.nativeId,
+      host: this.host.hostname,
+      port: this.host.port,
+      viaId,
+      ...(knownKeyTypes.length ? { knownKeyTypes } : {})
+    })
+    if (this.closed) throw new CancelledError()
     await this.verifyHostKey(hk.keyType, hk.key, hk.fingerprint)
+    if (this.closed) throw new CancelledError()
     this.setStatus('authenticating', 'Authenticating…')
     await this.authenticate()
+    if (this.closed) throw new CancelledError()
     for (const r of this.pendingRemember.splice(0)) await this.deps.remember(this.host, r.kind, r.value).catch(() => undefined)
     if (this.saveUsernameAfterAuth) await this.deps.saveUsername(this.host, this.username).catch(() => undefined)
   }
@@ -157,38 +177,48 @@ export class MobileSession {
     const a = this.host.auth
     let allowed: string[] = []
     let keyFailed = false
+    let partialAuth = false
 
     if (a.method === 'agent') throw new Error('SSH agents are not available on Android. Edit the host to use a key or password.')
 
     if (a.method === 'key') {
       const { key, passphrase } = await this.loadKey()
+      if (this.closed) throw new CancelledError()
       const r = await Native.sshAuthKey({ id: this.nativeId, username: this.username, privateKey: key, passphrase })
       if (r.ok) return
       allowed = r.allowed
-      keyFailed = true
+      partialAuth = r.partial
+      keyFailed = !r.partial
     }
 
     let passwordUsed: string | undefined
-    if (a.method === 'password' || (keyFailed && allowed.includes('password'))) {
+    let passwordRejectedByServer = false
+    if (a.method === 'password' || ((keyFailed || partialAuth) && allowed.includes('password'))) {
       for (let i = 0; i < MAX_TRIES; i++) {
         const note =
           keyFailed && i === 0 ? 'The server did not accept the SSH key. You can log in with a password instead.' : i > 0 ? 'Authentication failed. Try again.' : undefined
         const pw = await this.getPassword(i > 0 || keyFailed, note)
+        if (this.closed) throw new CancelledError()
         passwordUsed = pw
         const r: AuthResult = await Native.sshAuthPassword({ id: this.nativeId, username: this.username, password: pw })
         if (r.ok) return
         allowed = r.allowed
+        if (r.partial) {
+          partialAuth = true
+          break
+        }
         if (!allowed.includes('password')) break
+        passwordRejectedByServer = true
       }
     }
 
     if (!allowed.length || allowed.includes('keyboard-interactive')) {
-      this.kbdPassword = a.method === 'password' ? passwordUsed : undefined
+      this.kbdPassword = a.method === 'password' && !partialAuth && !passwordRejectedByServer ? passwordUsed : undefined
       const r = await Native.sshAuthKeyboard({ id: this.nativeId, username: this.username })
       if (r.ok) return
     }
 
-    if (a.method === 'key') throw new Error('The server rejected the SSH key')
+    if (a.method === 'key' && keyFailed) throw new Error('The server rejected the SSH key')
     throw new Error('Authentication failed: wrong username or password')
   }
 
@@ -196,7 +226,7 @@ export class MobileSession {
   kbdPassword?: string
 
   async answerKeyboard(instruction: string, prompt: string, echo: boolean): Promise<string | null> {
-    if (this.kbdPassword && !echo && /password/i.test(prompt)) {
+    if (this.kbdPassword && !echo && /password/i.test(prompt) && !/one[- ]time|otp|2fa|token|code|verification/i.test(prompt)) {
       const pw = this.kbdPassword
       this.kbdPassword = undefined
       return pw
@@ -355,6 +385,7 @@ export class MobileSession {
 
   /** Close this connection and every jump connection under it. */
   closeNative(): void {
+    this.closed = true
     void Native.sshClose({ id: this.nativeId }).catch(() => undefined)
     for (const j of [...this.jumps].reverse()) j.closeNative()
   }

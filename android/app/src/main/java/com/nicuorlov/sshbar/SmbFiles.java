@@ -20,6 +20,7 @@ import com.hierynomus.smbj.share.Share;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
@@ -75,9 +76,18 @@ final class SmbFiles {
     }
 
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int MAX_FILE_BYTES = 32 * 1024 * 1024;
 
-    // Encryption is used whenever the server speaks SMB 3; older servers still work unencrypted.
-    private static final SmbConfig CONFIG = SmbConfig.builder()
+    // Encryption is used whenever the server speaks SMB 3; signing is required for authenticated sessions
+    // so an active MITM cannot silently tamper with listings or files over SMB 2.x.
+    private static final SmbConfig AUTH_CONFIG = SmbConfig.builder()
+            .withTimeout(20, TimeUnit.SECONDS)
+            .withSoTimeout(30, TimeUnit.SECONDS)
+            .withEncryptData(true)
+            .withSigningRequired(true)
+            .build();
+    // Guest sessions have no session key for SMB signing.
+    private static final SmbConfig GUEST_CONFIG = SmbConfig.builder()
             .withTimeout(20, TimeUnit.SECONDS)
             .withSoTimeout(30, TimeUnit.SECONDS)
             .withEncryptData(true)
@@ -118,9 +128,17 @@ final class SmbFiles {
         final String path = smbPath(filePath);
         return withShare(t, share -> {
             try (File f = share.openFile(path, EnumSet.of(AccessMask.GENERIC_READ), null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN,
-                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))) {
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+                    InputStream in = f.getInputStream()) {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
-                f.read(out);
+                byte[] buf = new byte[65536];
+                int n;
+                int total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > MAX_FILE_BYTES) throw new SmbError("The sync file is too large (limit 32 MB)", null);
+                    out.write(buf, 0, n);
+                }
                 return out.toByteArray();
             } catch (SMBApiException e) {
                 if (e.getStatus() == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND) return null;
@@ -190,7 +208,8 @@ final class SmbFiles {
         if (t.share == null || smbPath(t.share).isEmpty()) throw new SmbError("Enter the share name", null);
         String host = t.host.trim();
         String shareName = smbPath(t.share);
-        SMBClient client = new SMBClient(CONFIG);
+        boolean guest = t.username == null || t.username.trim().isEmpty();
+        SMBClient client = new SMBClient(guest ? GUEST_CONFIG : AUTH_CONFIG);
         try {
             Connection conn = client.connect(host, t.port);
             Session session = conn.authenticate(auth(t));

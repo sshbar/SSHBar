@@ -81,6 +81,7 @@ export class TransferManager {
 
   cancelSession(sessionId: string): void {
     for (const j of this.jobs.values()) if (j.info.sessionId === sessionId) this.cancel(j.info.id)
+    this.clear(sessionId)
   }
 
   clear(sessionId: string): void {
@@ -104,7 +105,7 @@ export class TransferManager {
     const now = Date.now()
     if (!force && now - job.lastEmit < 200) return
     if (job.rateAt && now - job.rateAt >= 500) {
-      const inst = ((job.info.bytesDone - job.rateBytes) / (now - job.rateAt)) * 1000
+      const inst = Math.max(0, ((job.info.bytesDone - job.rateBytes) / (now - job.rateAt)) * 1000)
       job.info.bytesPerSec = job.info.bytesPerSec ? job.info.bytesPerSec * 0.6 + inst * 0.4 : inst
       job.rateBytes = job.info.bytesDone
       job.rateAt = now
@@ -139,8 +140,8 @@ export class TransferManager {
       if (job.cancelled) throw new Error('cancelled')
       const plan =
         job.info.direction === 'download'
-          ? await planDownload(sftp, job.info.source, job.info.destination)
-          : await planUpload(job.info.source, job.info.destination)
+          ? await planDownload(sftp, job.info.source, job.info.destination, () => job.cancelled)
+          : await planUpload(job.info.source, job.info.destination, () => job.cancelled)
       job.info.bytesTotal = plan.bytes
       job.info.filesTotal = plan.files.length
       this.progress(job, true)

@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -29,7 +29,7 @@ function unquote(v: string): string {
 }
 
 /** Parse OpenSSH client config text into blocks (Include is resolved; Match blocks are skipped). */
-export function parseSshConfig(text: string, baseDir = join(homedir(), '.ssh'), depth = 0): Block[] {
+export function parseSshConfig(text: string, baseDir = join(homedir(), '.ssh'), depth = 0, seen = new Set<string>()): Block[] {
   const blocks: Block[] = [{ patterns: ['*'], options: [] }]
   let cur: Block | null = blocks[0]
   for (const raw of text.split(/\r?\n/)) {
@@ -44,15 +44,22 @@ export function parseSshConfig(text: string, baseDir = join(homedir(), '.ssh'), 
       blocks.push(cur)
     } else if (key === 'match') {
       cur = null
-    } else if (key === 'include' && depth < 5) {
-      for (const inc of value.split(/\s+/)) {
-        const path = isAbsolute(inc) ? inc : inc.startsWith('~') ? join(homedir(), inc.slice(1)) : join(baseDir, inc)
-        const files = basename(path).includes('*')
+    } else if (key === 'include' && cur !== null && depth < 5) {
+      const tokens = value.match(/"[^"]*"|\S+/g)?.map(unquote) ?? []
+      for (const inc of tokens) {
+        const path = isAbsolute(inc)
+          ? inc
+          : inc === '~' || inc.startsWith('~/') || inc.startsWith('~\\')
+            ? join(homedir(), inc.slice(1))
+            : join(baseDir, inc)
+        const base = basename(path)
+        const files = /[*?]/.test(base)
           ? (() => {
               try {
-                const re = globRe(basename(path))
+                const re = globRe(base)
                 return readdirSync(dirname(path))
                   .filter((f) => re.test(f))
+                  .sort()
                   .map((f) => join(dirname(path), f))
               } catch {
                 return []
@@ -60,8 +67,18 @@ export function parseSshConfig(text: string, baseDir = join(homedir(), '.ssh'), 
             })()
           : [path]
         for (const f of files) {
+          let real = f
           try {
-            blocks.push(...parseSshConfig(readFileSync(f, 'utf8'), baseDir, depth + 1).slice(1))
+            real = realpathSync(f)
+          } catch {
+            continue
+          }
+          if (seen.has(real)) continue
+          seen.add(real)
+          try {
+            const sub = parseSshConfig(readFileSync(real, 'utf8'), baseDir, depth + 1, seen)
+            if (sub[0]?.options.length) cur.options.push(...sub[0].options)
+            blocks.push(...sub.slice(1))
           } catch {
             /* missing include */
           }
@@ -77,10 +94,13 @@ export function parseSshConfig(text: string, baseDir = join(homedir(), '.ssh'), 
 /** Turn parsed config into host records for every concrete (non-wildcard) Host alias. */
 export type ImportedHost = HostInput & { jumpAlias?: string }
 
-/** Split "[bind_address:]port" (also "[::1]:port" and "*:port"). */
+/** Split "[bind_address:]port" (also "[::1]:port", "*:port" and ":port"). */
 function splitBind(v: string): { address: string; port: number } {
-  const m = /^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/.exec(v)
-  if (m) return { address: (m[1] ?? m[2]) === '*' ? '0.0.0.0' : (m[1] ?? m[2]), port: Number(m[3]) }
+  const m = /^(?:\[([^\]]+)\]|([^:]*)):(\d+)$/.exec(v)
+  if (m) {
+    const rawAddr = m[1] ?? m[2] ?? ''
+    return { address: rawAddr === '' || rawAddr === '*' ? '0.0.0.0' : rawAddr, port: Number(m[3]) }
+  }
   return { address: '127.0.0.1', port: Number(v) }
 }
 
@@ -94,7 +114,7 @@ export function parseForward(kind: 'localforward' | 'remoteforward' | 'dynamicfo
   if (kind === 'dynamicforward') return { ...base, type: 'dynamic', destHost: '', destPort: 0 }
   if (!destSpec) return null
   const dest = splitBind(destSpec)
-  if (!dest.port || dest.address === '127.0.0.1' && !destSpec.includes(':')) return null
+  if (!Number.isInteger(dest.port) || dest.port < 1 || dest.port > 65535 || (dest.address === '127.0.0.1' && !destSpec.includes(':'))) return null
   return { ...base, type: kind === 'localforward' ? 'local' : 'remote', destHost: dest.address, destPort: dest.port }
 }
 

@@ -2,7 +2,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor
 import { randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type {
   Host,
@@ -71,11 +71,31 @@ const cipher: Cipher = {
         return { available: true, backend: b }
       }
       return { available: true, backend: process.platform === 'darwin' ? 'macOS Keychain' : 'Windows DPAPI' }
-    })()
+    })().catch((e) => {
+      cipherInfo = undefined
+      throw e
+    })
     return cipherInfo
   },
   encrypt: (s) => safeStorage.encryptStringAsync(s),
   decrypt: async (b) => (await safeStorage.decryptStringAsync(b)).result
+}
+
+function toTilde(p: string): string {
+  const home = homedir()
+  if (p === home) return '~'
+  return p.startsWith(home + sep) ? '~' + p.slice(home.length) : p
+}
+
+function isAllowedExternalUrl(raw: string, allowMailto: boolean): boolean {
+  try {
+    const u = new URL(raw)
+    if (u.protocol === 'http:' || u.protocol === 'https:') return true
+    if (allowMailto && u.protocol === 'mailto:') return true
+    return false
+  } catch {
+    return false
+  }
 }
 
 const dataDir = app.getPath('userData')
@@ -173,14 +193,27 @@ const remoteEdits = new RemoteEdits({
   emit: (ev) => send('edit:event', ev)
 })
 
-function emitSession(ev: SessionEvent): void {
+function emitSession(s: SshSession, ev: SessionEvent): void {
+  const isCurrent = sessions.get(ev.sessionId) === s
+  if (!isCurrent && ev.type !== 'closed') return
   send('ssh:event', ev)
   if (ev.type === 'closed') {
-    sessions.delete(ev.sessionId)
-    transfers.cancelSession(ev.sessionId)
-    cancelPrompts(ev.sessionId)
-    // keep open edits across a dropped connection (it reconnects in place); otherwise stop watching
-    if (!ev.lost && ev.reason !== 'Reconnecting') void remoteEdits.closeSession(ev.sessionId)
+    if (isCurrent) {
+      sessions.delete(ev.sessionId)
+      transfers.cancelSession(ev.sessionId)
+      cancelPrompts(ev.sessionId)
+      for (const [sid, st] of streams) {
+        if (st.sessionId !== ev.sessionId) continue
+        streams.delete(sid)
+        try {
+          st.ch.close()
+        } catch {
+          /* ignore */
+        }
+      }
+      // keep open edits across a dropped connection (it reconnects in place); otherwise stop watching
+      if (!ev.lost && ev.reason !== 'Reconnecting') void remoteEdits.closeSession(ev.sessionId)
+    }
   }
 }
 
@@ -210,6 +243,7 @@ async function rememberSecret(host: Host, kind: SecretKind, value: string): Prom
 
 /** Raw byte streams over a session (the remote desktop viewer); they end with the session's connection. */
 const streams = new Map<string, { sessionId: string; ch: ClientChannel }>()
+const openingStreams = new Set<string>()
 
 function session(id: string): SshSession {
   const s = sessions.get(id)
@@ -333,6 +367,12 @@ function secretKind(v: unknown): SecretKind {
   return v
 }
 
+function userSecretOwner(v: unknown): string {
+  const id = str(v)
+  if (!id || id.includes(':') || id === '__sync_file__' || id.startsWith('__')) throw new Error('Invalid host id')
+  return id
+}
+
 /** The system's own right-click menu; resolves with the chosen item's id, or null when dismissed. */
 function showContextMenu(items: unknown): Promise<string | null> {
   return new Promise((resolve) => {
@@ -383,7 +423,7 @@ function registerIpc(): void {
     const defaultKey = ['id_ed25519', 'id_ecdsa', 'id_rsa'].map((k) => join(homedir(), '.ssh', k)).find((p) => existsSync(p))
     const found = hostsFromSshConfig(parseSshConfig(text), {
       hasAgent: !!process.env.SSH_AUTH_SOCK,
-      defaultKey: defaultKey?.replace(homedir(), '~')
+      defaultKey: defaultKey ? toTilde(defaultKey) : undefined
     })
     const existing = hosts.list()
     let added = 0
@@ -398,6 +438,7 @@ function registerIpc(): void {
         continue
       }
       const saved = await hosts.save(h)
+      existing.push(saved)
       idByAlias.set(saved.label, saved.id)
       if (jumpAlias) pendingJumps.push({ id: saved.id, alias: jumpAlias })
       added++
@@ -446,7 +487,9 @@ function registerIpc(): void {
           skipped++
           continue
         }
-        await hosts.save(clean)
+        const saved = await hosts.save(clean)
+        existing.push(saved)
+        existingIds.add(saved.id)
         added++
       } catch {
         skipped++
@@ -462,9 +505,9 @@ function registerIpc(): void {
 
   // ----- secrets (write-only from the renderer's point of view) -----
   handle('secrets:backend', () => secrets.backend())
-  handle('secrets:set', (hostId: string, kind: SecretKind, value: string) => secrets.set(str(hostId), secretKind(kind), str(value)))
-  handle('secrets:has', (hostId: string) => secrets.has(str(hostId)))
-  handle('secrets:remove', (hostId: string, kind: SecretKind) => secrets.remove(str(hostId), secretKind(kind)))
+  handle('secrets:set', (hostId: string, kind: SecretKind, value: string) => secrets.set(userSecretOwner(hostId), secretKind(kind), str(value)))
+  handle('secrets:has', (hostId: string) => secrets.has(userSecretOwner(hostId)))
+  handle('secrets:remove', (hostId: string, kind: SecretKind) => secrets.remove(userSecretOwner(hostId), secretKind(kind)))
 
   // ----- settings -----
   handle('settings:get', () => settings.get())
@@ -545,7 +588,7 @@ function registerIpc(): void {
         const current = hosts.get(h.id)
         if (current && !current.username) await hosts.save({ ...current, username })
       },
-      emit: emitSession
+      emit: (ev) => emitSession(s, ev)
     })
     sessions.set(id, s)
     void s.start(Math.max(10, Number(cols) || 80), Math.max(5, Number(rows) || 24))
@@ -573,9 +616,21 @@ function registerIpc(): void {
   // ----- raw streams (remote desktop) -----
   handle('stream:open', async (sid: string, streamId: string, target: unknown) => {
     const id = str(streamId)
-    if (!/^[0-9a-f-]{36}$/i.test(id) || streams.has(id)) throw new Error('Invalid stream id')
-    const ch = await session(str(sid)).openStream(sanitizeStreamTarget(target))
-    const entry = { sessionId: str(sid), ch }
+    const sessionId = str(sid)
+    if (!/^[0-9a-f-]{36}$/i.test(id) || streams.has(id) || openingStreams.has(id)) throw new Error('Invalid stream id')
+    const cleanTarget = sanitizeStreamTarget(target)
+    openingStreams.add(id)
+    let ch: ClientChannel
+    try {
+      ch = await session(sessionId).openStream(cleanTarget)
+    } finally {
+      openingStreams.delete(id)
+    }
+    if (!sessions.has(sessionId)) {
+      ch.close()
+      throw new Error('This session is no longer connected')
+    }
+    const entry = { sessionId, ch }
     streams.set(id, entry)
     let stderr = ''
     let exitCode: number | undefined
@@ -673,7 +728,7 @@ function registerIpc(): void {
       properties: ['openFile', 'showHiddenFiles']
     })
     if (res.canceled || !res.filePaths[0]) return null
-    return res.filePaths[0].startsWith(homedir()) ? '~' + res.filePaths[0].slice(homedir().length) : res.filePaths[0]
+    return toTilde(res.filePaths[0])
   })
   handle('clipboard:read', () => clipboard.readText())
   handle('clipboard:write', (text: string) => clipboard.writeText(str(text)))
@@ -685,7 +740,8 @@ function registerIpc(): void {
   handle('updates:install', (version: string) => installUpdate(str(version)))
   handle('updates:restart', () => restartIntoUpdate())
   handle('shell:openExternal', async (url: string) => {
-    if (/^(https?:\/\/|mailto:)/i.test(str(url))) await shell.openExternal(url)
+    const u = str(url)
+    if (isAllowedExternalUrl(u, true)) await shell.openExternal(u)
   })
 }
 
@@ -738,7 +794,7 @@ function createWindow(): void {
   })
   win.once('ready-to-show', () => win?.show())
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    if (isAllowedExternalUrl(url, false)) void shell.openExternal(url)
     return { action: 'deny' }
   })
   win.webContents.on('will-navigate', (e, url) => {

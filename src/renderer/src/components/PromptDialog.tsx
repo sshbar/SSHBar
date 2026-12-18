@@ -38,7 +38,7 @@ function HostKeyPrompt({ prompt, answer }: { prompt: Extract<PromptRequest, { ki
       width={560}
       footer={
         <>
-          <button className="btn" onClick={() => answer({ ok: false })} autoFocus={changed}>
+          <button className="btn" onClick={() => answer({ ok: false })} autoFocus>
             Cancel
           </button>
           {!changed && (
@@ -46,7 +46,7 @@ function HostKeyPrompt({ prompt, answer }: { prompt: Extract<PromptRequest, { ki
               Connect once
             </button>
           )}
-          <button className={`btn ${changed ? 'danger' : 'primary'}`} onClick={() => answer({ ok: true, remember: true })} autoFocus={!changed}>
+          <button className={`btn ${changed ? 'danger' : 'primary'}`} onClick={() => answer({ ok: true, remember: true })}>
             {changed ? 'Replace key & connect' : 'Trust & connect'}
           </button>
         </>

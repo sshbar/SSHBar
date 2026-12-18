@@ -58,8 +58,15 @@ export class ForwardManager {
     try {
       if (fwd.type === 'remote') await this.startRemote(rt)
       else await this.startListener(rt)
+      if (this.runtimes.get(fwd.id) !== rt) {
+        // stopped while starting: tear down the newly opened listener/bind immediately
+        rt.server?.close()
+        if (rt.remoteBind) this.client.unforwardIn(rt.remoteBind.address, rt.remoteBind.port, () => undefined)
+        return { ...rt.state, status: 'error', error: 'Stopped' }
+      }
       rt.state.status = 'active'
     } catch (e) {
+      if (this.runtimes.get(fwd.id) !== rt) return { ...rt.state, status: 'error', error: 'Stopped' }
       rt.state.status = 'error'
       rt.state.error = friendly(e as NodeJS.ErrnoException, fwd)
       rt.server?.close()
@@ -104,6 +111,10 @@ export class ForwardManager {
         sock.pause()
         this.openFromServer(sock, fwd.destHost, fwd.destPort).then(
           (ch) => {
+            if (sock.destroyed || sock.closed) {
+              ch.destroy()
+              return
+            }
             pipeBoth(sock, ch)
             sock.resume()
           },
@@ -127,24 +138,41 @@ export class ForwardManager {
 
   /** Minimal SOCKS5 (RFC 1928): no authentication, CONNECT only; names are resolved on the server. */
   private socks5(sock: Socket): void {
+    const MAX_HANDSHAKE_BYTES = 1024
     let buf = Buffer.alloc(0)
     let stage: 'greeting' | 'request' | 'done' = 'greeting'
-    const fail = (code: number): void => {
-      sock.end(Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]))
+    const timer = setTimeout(() => sock.destroy(), 15_000)
+    const doneHandshake = (): void => {
+      clearTimeout(timer)
       stage = 'done'
+      sock.off('data', onData)
+    }
+    sock.once('close', () => clearTimeout(timer))
+    const fail = (code: number): void => {
+      doneHandshake()
+      sock.end(Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]))
     }
     const onData = (chunk: Buffer): void => {
+      if (stage === 'done') return
+      if (buf.length + chunk.length > MAX_HANDSHAKE_BYTES) {
+        doneHandshake()
+        sock.destroy()
+        return
+      }
       buf = Buffer.concat([buf, chunk])
       if (stage === 'greeting') {
         if (buf.length < 2) return
         const n = buf[1]
-        if (buf[0] !== 5) return void sock.destroy()
+        if (buf[0] !== 5) {
+          doneHandshake()
+          return void sock.destroy()
+        }
         if (buf.length < 2 + n) return
         const methods = buf.subarray(2, 2 + n)
         buf = buf.subarray(2 + n)
         if (!methods.includes(0)) {
+          doneHandshake()
           sock.end(Buffer.from([5, 0xff]))
-          stage = 'done'
           return
         }
         sock.write(Buffer.from([5, 0]))
@@ -153,7 +181,10 @@ export class ForwardManager {
       if (stage === 'request') {
         if (buf.length < 5) return
         const [ver, cmd, , atyp] = buf
-        if (ver !== 5) return void sock.destroy()
+        if (ver !== 5) {
+          doneHandshake()
+          return void sock.destroy()
+        }
         let host: string
         let off: number
         if (atyp === 1) {
@@ -175,12 +206,15 @@ export class ForwardManager {
         }
         const port = buf.readUInt16BE(off)
         const rest = buf.subarray(off + 2)
-        stage = 'done'
-        sock.off('data', onData)
+        doneHandshake()
         if (cmd !== 1) return fail(7) // command not supported
         sock.pause()
         this.openFromServer(sock, host, port).then(
           (ch) => {
+            if (sock.destroyed || sock.closed) {
+              ch.destroy()
+              return
+            }
             sock.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
             if (rest.length) ch.write(rest)
             pipeBoth(sock, ch)
@@ -199,20 +233,47 @@ export class ForwardManager {
     if (this.tcpHandlerInstalled) return
     this.tcpHandlerInstalled = true
     this.client.on('tcp connection', (info, accept, reject) => {
-      const rt = [...this.runtimes.values()].find(
+      const wildcard = (a: string): boolean => !a || a === '0.0.0.0' || a === '::' || a === '*'
+      const candidates = [...this.runtimes.values()].filter(
         (r) => r.remoteBind && r.remoteBind.port === info.destPort && r.state.status === 'active'
       )
+      const rt =
+        candidates.find((r) => r.remoteBind!.address === info.destIP) ??
+        candidates.find((r) => wildcard(r.remoteBind!.address)) ??
+        candidates[0]
       if (!rt) return reject()
       const fwd = rt.state.forward
       const local = netConnect({ host: fwd.destHost || '127.0.0.1', port: fwd.destPort })
-      local.once('connect', () => {
-        const ch = accept()
-        this.track(rt, local)
-        pipeBoth(local, ch)
-      })
-      local.once('error', () => {
-        reject()
+      let settled = false
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          reject()
+          local.destroy()
+        }
+      }, 15_000)
+      this.track(rt, local)
+      const onError = (): void => {
+        clearTimeout(timer)
+        if (!settled) {
+          settled = true
+          reject()
+        }
         local.destroy()
+      }
+      local.once('error', onError)
+      local.once('connect', () => {
+        clearTimeout(timer)
+        local.off('error', onError)
+        if (settled) return
+        settled = true
+        if (this.runtimes.get(rt.state.id) !== rt || rt.state.status !== 'active') {
+          reject()
+          local.destroy()
+          return
+        }
+        const ch = accept()
+        pipeBoth(local, ch)
       })
     })
   }

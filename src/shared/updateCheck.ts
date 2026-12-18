@@ -66,7 +66,15 @@ export function releaseFromJson(json: unknown): { version: string; url: string }
   if (!parseVersion(tag)) return null
   // only ever send people to this project's own release pages
   const html = typeof r.html_url === 'string' ? r.html_url : ''
-  const url = html.startsWith(`https://github.com/${RELEASES_REPO}/releases/`) ? html : RELEASES_PAGE
+  let url = RELEASES_PAGE
+  try {
+    const parsed = new URL(html)
+    if (parsed.origin === 'https://github.com' && parsed.pathname.startsWith(`/${RELEASES_REPO}/releases/`)) {
+      url = parsed.href
+    }
+  } catch {
+    /* keep default RELEASES_PAGE */
+  }
   return { version: tag.replace(/^v/, ''), url }
 }
 

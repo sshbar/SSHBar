@@ -30,7 +30,16 @@ export class SecretStore {
     private cipher: Cipher
   ) {
     this.file = join(dir, 'secrets.json')
-    this.data = { version: 1, entries: readJsonSync<SecretsFile>(this.file, { version: 1, entries: {} }).entries ?? {} }
+    const raw = readJsonSync<Partial<SecretsFile>>(this.file, { version: 1, entries: {} })
+    const entries: Record<string, string> = Object.create(null)
+    if (raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
+      for (const [k, v] of Object.entries(raw.entries)) if (typeof v === 'string') entries[k] = v
+    }
+    this.data = { version: 1, entries }
+  }
+
+  private assertOwnerId(hostId: string): void {
+    if (!hostId || hostId.includes(':')) throw new Error('Invalid secret owner id')
   }
 
   onChange(cb: () => void): () => void {
@@ -77,6 +86,7 @@ export class SecretStore {
   }
 
   async set(hostId: string, kind: SecretKind, value: string): Promise<void> {
+    this.assertOwnerId(hostId)
     await this.assertAvailable()
     if (!value) return this.remove(hostId, kind)
     this.data.entries[`${hostId}:${kind}`] = (await this.cipher.encrypt(value)).toString('base64')
@@ -95,18 +105,20 @@ export class SecretStore {
 
   has(hostId: string): Record<SecretKind, boolean> {
     return {
-      password: `${hostId}:password` in this.data.entries,
-      key: `${hostId}:key` in this.data.entries,
-      passphrase: `${hostId}:passphrase` in this.data.entries
+      password: Object.hasOwn(this.data.entries, `${hostId}:password`),
+      key: Object.hasOwn(this.data.entries, `${hostId}:key`),
+      passphrase: Object.hasOwn(this.data.entries, `${hostId}:passphrase`)
     }
   }
 
   async remove(hostId: string, kind: SecretKind): Promise<void> {
+    this.assertOwnerId(hostId)
     delete this.data.entries[`${hostId}:${kind}`]
     await this.persist()
   }
 
   async removeHost(hostId: string): Promise<void> {
+    this.assertOwnerId(hostId)
     for (const k of Object.keys(this.data.entries)) {
       if (k.startsWith(`${hostId}:`)) delete this.data.entries[k]
     }
@@ -114,6 +126,8 @@ export class SecretStore {
   }
 
   async copyHost(fromId: string, toId: string): Promise<void> {
+    this.assertOwnerId(fromId)
+    this.assertOwnerId(toId)
     for (const [k, v] of Object.entries(this.data.entries)) {
       if (k.startsWith(`${fromId}:`)) this.data.entries[`${toId}:${k.slice(fromId.length + 1)}`] = v
     }

@@ -50,10 +50,14 @@ export function FileSyncSection() {
   }
 
   const choose = async (mode: Setup['mode']): Promise<void> => {
-    const path = await api.fileSync.choosePath(mode)
-    if (path) {
-      reset()
-      setSetup({ mode, path })
+    try {
+      const path = await api.fileSync.choosePath(mode)
+      if (path) {
+        reset()
+        setSetup({ mode, path })
+      }
+    } catch (e) {
+      setError(errorText(e))
     }
   }
 
@@ -238,6 +242,7 @@ export function FileSyncSection() {
               <input
                 type="checkbox"
                 checked={status.sharePassSecrets}
+                disabled={busy}
                 onChange={(e) => void run(() => api.fileSync.setSharePassSecrets(e.target.checked))}
               />
               <span>
@@ -247,13 +252,13 @@ export function FileSyncSection() {
             </label>
           )}
           <div className="row gap wrap">
-            <button className="btn" disabled={status.syncing} onClick={() => void run(() => api.fileSync.syncNow())}>
+            <button className="btn" disabled={busy || status.syncing} onClick={() => void run(() => api.fileSync.syncNow())}>
               <RefreshCw size={14} className={status.syncing ? 'spin' : ''} /> Sync now
             </button>
-            <button className="btn" onClick={() => (reset(), setChanging(true))}>
+            <button className="btn" disabled={busy} onClick={() => (reset(), setChanging(true))}>
               Change master password
             </button>
-            <button className="btn" onClick={() => void run(() => api.fileSync.disable(), 'Sync turned off. The file itself was left in place.')}>
+            <button className="btn" disabled={busy} onClick={() => void run(() => api.fileSync.disable(), 'Sync turned off. The file itself was left in place.')}>
               Turn off
             </button>
           </div>
