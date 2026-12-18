@@ -4,7 +4,7 @@
 
 **SSH + *bar*, Romanian for pub: the place where all your servers meet.**
 
-A cross-platform SSH client for Linux, Windows, macOS (beta) and Android: terminal, file manager, port forwarding, jump hosts and live server stats. It integrates with Proton Pass and syncs between your devices through an encrypted file, with no server or account.
+A cross-platform SSH client for Linux, Windows, macOS (beta) and Android: terminal, file manager, port forwarding, jump hosts, live server stats and the screens of your VMs (Proxmox consoles and VNC). It integrates with Proton Pass and syncs between your devices through an encrypted file, with no server or account.
 
 <p align="center"><a href="docs/media/hero.png"><img src="docs/media/hero.png" alt="SSHbar: a terminal session running htop, with tabs for two servers and live CPU, memory, network and disk stats along the bottom"></a></p>
 
@@ -42,6 +42,7 @@ At startup SSHbar asks GitHub for the latest release and shows a notice with a d
 | **Terminal** | xterm.js with 256 colours and truecolor, clickable links, copy/paste, a right-click menu (or PuTTY-style right-click copy/paste, if you prefer), multiple tabs and reconnect. Closing a connected tab, or quitting with connections open, asks first. When a connection drops (network change, sleep, server restart) it reconnects by itself in the same tab, keeping the scrollback. Search the scrollback with `Ctrl+Shift+F` (`⌘F` on macOS). | <a href="docs/media/hero.png"><img src="docs/media/hero.png" width="220" alt="Terminal with live stats"></a> |
 | **Snippets** | Saved commands, pasted or run in the current session from a palette (`Ctrl+Shift+S`). Multi-line snippets use bracketed paste. Snippets sync along with your hosts. While you type a command, matching snippets are offered after 3 letters (`sudo apt up` → `sudo apt update`, `sudo apt upgrade`): pick one with `↑` `↓` and `Enter`, click it, or tap it on Android. It is only filled in, you run it. Off switch under *Settings → Terminal*. | <a href="docs/media/snippet-palette.png"><img src="docs/media/snippet-palette.png" width="220" alt="Snippet palette"></a> |
 | **File manager** | Dual-pane local ↔ remote SFTP browser. Drag & drop between panes or from the OS, upload/download of files *and folders*, rename, new folder, delete, and a transfer queue with progress, speed and cancel. **Edit** opens a remote file in your own editor (choose one in Settings), and every save is uploaded back, with a warning if the file changed on the server meanwhile. | <a href="docs/media/files.png"><img src="docs/media/files.png" width="220" alt="Dual-pane file manager"></a> |
+| **Remote desktop** | A session's **Desktop** tab shows a VM's screen through the SSH connection. On a Proxmox VE host it lists the node's VMs and opens a VM's own console, the one the Proxmox web UI shows, so nothing is installed in the VM (log in as root, or as a user allowed to run `sudo qm` without a password). It can also open any VNC server the server can reach (TigerVNC, x11vnc, wayvnc…), tunnelled like `ssh -L`. Fit-to-window or actual size, Ctrl+Alt+Del, and typing the clipboard's text for password fields. On Android: tap to click, two-finger tap to right-click, and a key row with Ctrl, Alt and Win above the keyboard. Drawn by [noVNC](https://github.com/novnc/noVNC). |  |
 | **Live stats (bottom panel)** | CPU % with sparkline, RAM (and swap), network ↓/↑ throughput, disk usage per mount, load average and uptime. Read from `/proc` over the existing connection, so nothing is installed on the server. |  |
 | **Security** | Trust-on-first-use host key verification with a loud warning when a key changes. `~/.ssh/known_hosts` is honoured (read-only). Secrets saved on a device are encrypted with the OS keychain. Sandboxed renderer with a strict CSP. |  |
 
@@ -215,7 +216,7 @@ The APK is signed with the project's release key, supplied as repository secrets
 
 ## Android app
 
-The phone app shares the desktop's screens and its host model, with SSH done natively by [sshj](https://github.com/hierynomus/sshj). It has terminal, live stats, jump hosts, password, key and 2FA logins, snippets, and the encrypted sync file, either on a NAS share it opens itself (SMB 2/3 through [smbj](https://github.com/hierynomus/smbj)) or through Android's file picker. To get your desktop hosts on the phone:
+The phone app shares the desktop's screens and its host model, with SSH done natively by [sshj](https://github.com/hierynomus/sshj). It has terminal, live stats, the remote desktop, jump hosts, password, key and 2FA logins, snippets, and the encrypted sync file, either on a NAS share it opens itself (SMB 2/3 through [smbj](https://github.com/hierynomus/smbj)) or through Android's file picker. To get your desktop hosts on the phone:
 
 1. On the computer: **Settings → Encrypted sync file**. Hosts that use Proton Pass keys or passwords need **Share Proton Pass keys and passwords with my phones** turned on, because phones have no Proton Pass CLI.
 2. On the phone: **Settings → Encrypted sync file**, then
@@ -223,6 +224,8 @@ The phone app shares the desktop's screens and its host model, with SSH done nat
    - file in a cloud drive: **Use existing sync file…** and tap ☰ in the picker to see Drive, Dropbox, OneDrive and Proton Drive. An app that is missing there may have been switched off by Android for not being used: turn it back on in the phone's **Settings → Apps**.
 
 Passwords and keys saved on the phone, including the NAS password, are encrypted with the Android Keystore. They never change the host settings shared with your computers.
+
+A row of keys sits above the soft keyboard: Esc, Tab, arrows, Home/End, PgUp/PgDn and sticky **Ctrl** and **Alt**. While Ctrl is on, a second row offers the usual shortcuts as buttons (in nano: **^X** Exit, **^O** / **^S** Save, **^W** Find, **^K** Cut, **^U** Paste…), or type the letter on the keyboard.
 
 Debug builds install as a separate app ("SSHbar dev", `com.nicuorlov.sshbar.dev`) next to the released one. `scripts/smb-server.sh` starts a disposable Samba server for testing the NAS option (`adb reverse tcp:4450 tcp:4450`, then address `127.0.0.1:4450`).
 
@@ -236,5 +239,5 @@ JAVA_HOME=<JDK 21> ANDROID_HOME=<Android SDK> npm run android:apk   # debug APK 
 
 Made by Nicolae Orlov, [nicuorlov.com](https://nicuorlov.com), contact@nicuorlov.com. Report security issues privately as described in [SECURITY.md](SECURITY.md).
 
-Released under the [MIT license](LICENSE).
+Released under the [MIT license](LICENSE). The remote desktop viewer bundles [noVNC](https://github.com/novnc/noVNC) unmodified, under its own [MPL 2.0 license](https://github.com/novnc/noVNC/blob/master/LICENSE.txt).
 

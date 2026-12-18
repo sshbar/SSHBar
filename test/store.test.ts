@@ -87,7 +87,7 @@ describe('renderer store', () => {
         settings: { autoReconnect } as never,
         hosts: [host] as never,
         sessions: {
-          s9: { id: 's9', hostId: 'h1', label: 'web', subtitle: '', status: 'connected', cpuHistory: [], netHistory: [], view: 'terminal', filesOpened: false, forwards: [] }
+          s9: { id: 's9', hostId: 'h1', label: 'web', subtitle: '', status: 'connected', cpuHistory: [], netHistory: [], view: 'terminal', filesOpened: false, desktopOpened: false, forwards: [] }
         },
         tabs: ['s9']
       })
@@ -171,7 +171,7 @@ describe('renderer store', () => {
       useStore.setState({
         settings: { confirmClose } as never,
         sessions: {
-          s1: { id: 's1', hostId: 'h1', label: 'web', subtitle: '', status, cpuHistory: [], netHistory: [], view: 'terminal', filesOpened: false, forwards: [] }
+          s1: { id: 's1', hostId: 'h1', label: 'web', subtitle: '', status, cpuHistory: [], netHistory: [], view: 'terminal', filesOpened: false, desktopOpened: false, forwards: [] }
         },
         tabs: ['s1'],
         active: 's1',

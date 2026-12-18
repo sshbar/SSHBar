@@ -214,6 +214,29 @@ body.mobile .tabbar::-webkit-scrollbar {
 .term-keys button:active {
   background: var(--bg-4);
 }
+/* Ctrl shortcuts, shown above the key row while Ctrl is on */
+.term-keys-wrap {
+  flex: none;
+}
+.term-keys.combos button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  min-width: 52px;
+  padding: 0 6px;
+  line-height: 1.05;
+}
+.term-keys.combos b {
+  font-size: 13px;
+  color: var(--accent);
+}
+.term-keys.combos small {
+  font-family: system-ui, sans-serif;
+  font-size: 10px;
+  color: var(--text-2);
+}
 
 /* stats bar: under the tabs on phones, so the key row sits right on top of the keyboard */
 body.mobile .tabbar {

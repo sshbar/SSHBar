@@ -31,6 +31,8 @@ import { passRef, type PassSecret } from '../shared/vaultSync'
 import { SnippetStore } from './store/snippets'
 import { checkForUpdate } from '../shared/updateCheck'
 import { isOwnPage } from './appUrl'
+import { sanitizeStreamTarget } from '../shared/desktop'
+import type { ClientChannel } from 'ssh2'
 import { installAppImageUpdate, runningAppImage, startAfterExit } from './appImageUpdate'
 import { convertTermix, isTermixExport } from './importers/termix'
 import { RemoteEdits, editorLauncher } from './remoteEdit'
@@ -205,6 +207,9 @@ async function rememberSecret(host: Host, kind: SecretKind, value: string): Prom
   if (kind === 'passphrase') current.auth.passphrase = { source: 'local' }
   await hosts.save(current)
 }
+
+/** Raw byte streams over a session (the remote desktop viewer); they end with the session's connection. */
+const streams = new Map<string, { sessionId: string; ch: ClientChannel }>()
 
 function session(id: string): SshSession {
   const s = sessions.get(id)
@@ -564,6 +569,34 @@ function registerIpc(): void {
     return session(str(id)).startForward(clean)
   })
   handle('fwd:stop', (id: string, fid: string) => sessions.get(str(id))?.stopForward(str(fid)))
+
+  // ----- raw streams (remote desktop) -----
+  handle('stream:open', async (sid: string, streamId: string, target: unknown) => {
+    const id = str(streamId)
+    if (!/^[0-9a-f-]{36}$/i.test(id) || streams.has(id)) throw new Error('Invalid stream id')
+    const ch = await session(str(sid)).openStream(sanitizeStreamTarget(target))
+    const entry = { sessionId: str(sid), ch }
+    streams.set(id, entry)
+    let stderr = ''
+    let exitCode: number | undefined
+    ch.on('data', (b: Buffer) => send('stream:data', id, b))
+    ch.stderr?.on('data', (b: Buffer) => (stderr = (stderr + b.toString('utf8')).slice(-2000)))
+    ch.on('exit', (code: number | null) => (exitCode = code ?? undefined))
+    ch.on('close', () => {
+      if (streams.get(id) === entry) streams.delete(id)
+      send('stream:end', id, { exitCode, error: stderr || undefined })
+    })
+  })
+  ipcMain.on('stream:write', (e, id: string, data: unknown) => {
+    if (isTrustedSender(e) && data instanceof Uint8Array) streams.get(id)?.ch.write(Buffer.from(data))
+  })
+  ipcMain.on('stream:close', (e, id: string) => {
+    if (!isTrustedSender(e)) return
+    const s = streams.get(id)
+    if (!s) return
+    s.ch.end()
+    s.ch.close()
+  })
 
   // ----- prompts -----
   ipcMain.on('prompt:respond', (e, id: string, res: PromptResponse) => {

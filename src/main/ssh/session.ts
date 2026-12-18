@@ -9,7 +9,7 @@ import { fingerprint, keyTypeOf } from '../store/knownHosts'
 import type { ProtonPass } from '../protonpass'
 import { StatsParser, statsCommand } from './stats'
 import { ForwardManager } from './forwarding'
-import type { ForwardState, PortForward } from '../../shared/types'
+import type { ForwardState, PortForward, StreamTarget } from '../../shared/types'
 
 export type PromptInput = PromptRequest extends infer T ? (T extends { id: string } ? Omit<T, 'id'> : never) : never
 
@@ -195,6 +195,15 @@ export class SshSession {
         const hint = /prohibited/i.test(err.message) ? ' (TCP forwarding is disabled on that server: AllowTcpForwarding)' : ''
         reject(new Error(`${this.host.label} could not reach ${host}:${port}: ${err.message}${hint}`))
       })
+    })
+  }
+
+  /** A raw byte stream for the remote desktop viewer: a command's stdin/stdout, or a TCP connection from the server. */
+  openStream(target: StreamTarget): Promise<ClientChannel> {
+    if (this.closed || this.status !== 'connected') return Promise.reject(new Error('This session is not connected'))
+    if (target.kind === 'tcp') return this.forwardOut(target.host, target.port)
+    return new Promise((resolve, reject) => {
+      this.client.exec(target.command, (err, ch) => (err ? reject(err) : resolve(ch)))
     })
   }
 

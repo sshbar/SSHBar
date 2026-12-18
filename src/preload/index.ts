@@ -84,6 +84,14 @@ const api: SSHbarApi = {
     onEvent: (cb) => on('ssh:event', cb)
   },
 
+  streams: {
+    open: (sessionId, streamId, target) => invoke('stream:open', sessionId, streamId, target),
+    write: (id, data) => ipcRenderer.send('stream:write', id, data),
+    close: (id) => ipcRenderer.send('stream:close', id),
+    onData: (cb) => on('stream:data', cb),
+    onEnd: (cb) => on('stream:end', cb)
+  },
+
   prompts: {
     onRequest: (cb) => on('prompt:request', cb),
     onCancel: (cb) => on('prompt:cancel', cb),

@@ -8,6 +8,7 @@ import { api } from '../api'
 import { useStore } from '../store'
 import { attachTerminal, registerTerminalControls } from '../terminalBus'
 import { enableSoftKeyboardInput, enableTouchScroll, restartSoftKeyboard } from '../touchInput'
+import { CTRL_COMBOS, applyModifiers } from '../termKeys'
 import type { Snippet } from '../../../shared/types'
 import { InputLine, suggestSnippets, type Suggestion } from '../../../shared/snippetSuggest'
 import { SnippetSuggestions, type SuggestState } from './SnippetSuggestions'
@@ -43,7 +44,8 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
   const settings = useStore((s) => s.settings)
   const status = useStore((s) => s.sessions[sessionId]?.status)
   const searchRef = useRef<SearchAddon | null>(null)
-  const sendRef = useRef<(d: string) => void>(() => undefined)
+  const sendRef = useRef<(d: string) => boolean>(() => false)
+  const writeRef = useRef<(d: string) => void>(() => undefined)
   const [search, setSearch] = useState<{ open: boolean; q: string; caseSensitive: boolean; found: boolean | null }>({
     open: false,
     q: '',
@@ -251,23 +253,18 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
       api.ssh.write(sessionId, d)
       refreshSuggest(true)
     }
-    const send = (d: string): void => {
-      const m = mods.current
-      if ((m.ctrl || m.alt) && d.length === 1) {
-        let out = d
-        if (m.ctrl) {
-          const c = d.toUpperCase().charCodeAt(0)
-          if (c >= 64 && c <= 95) out = String.fromCharCode(c - 64) // Ctrl+A..Z, [ \\ ] ^ _
-          else if (d === ' ') out = '\x00'
-        }
-        if (m.alt) out = '\x1b' + out
+    /** Returns true when a sticky Ctrl / Alt from the key row was used up by this key. */
+    const send = (d: string): boolean => {
+      const out = applyModifiers(d, mods.current)
+      if (out !== null) {
         mods.current = { ctrl: false, alt: false }
         setModState({ ctrl: false, alt: false })
-        d = out
       }
-      write(d)
+      write(out ?? d)
+      return out !== null
     }
     sendRef.current = send
+    writeRef.current = write
     const dataSub = term.onData(send)
     const binSub = term.onBinary(send)
     const resizeSub = term.onResize(({ cols, rows }) => {
@@ -314,9 +311,15 @@ export function TerminalPane({ sessionId, visible }: { sessionId: string; visibl
 
     // Touch scrolling (xterm.js only scrolls with a mouse wheel): swipe through the scrollback with
     // momentum; in full-screen programs (less, vim, htop) a swipe sends arrow keys instead.
-    const removeTouch = isMobile ? enableTouchScroll(el, term, (d) => sendRef.current(d)) : () => undefined
+    const removeTouch = isMobile ? enableTouchScroll(el, term, (d) => writeRef.current(d)) : () => undefined
     // Soft keyboards compose whole words; send each letter as it is typed instead (see enableSoftKeyboardInput)
-    const removeIme = isMobile ? enableSoftKeyboardInput(el, (d) => sendRef.current(d)) : () => undefined
+    // A letter that went out as Ctrl+letter must not stay in the word the keyboard is composing, or its
+    // next correction would send Backspaces for text the server never got: start a fresh word.
+    const removeIme = isMobile
+      ? enableSoftKeyboardInput(el, (d) => {
+          if (sendRef.current(d)) setTimeout(() => restartSoftKeyboard(el), 0)
+        })
+      : () => undefined
 
     return () => {
       removeIme()
@@ -466,7 +469,11 @@ const KEYS: { label: string; seq: string }[] = [
   { label: 'PgDn', seq: '\x1b[6~' }
 ]
 
-/** Extra keys row for touch keyboards. Buttons don't take focus, so the soft keyboard stays open. */
+/**
+ * Extra keys row for touch keyboards. Buttons don't take focus, so the soft keyboard stays open.
+ * While Ctrl is on, a second row offers the usual Ctrl shortcuts (nano's Exit, Save…) as buttons, so
+ * they don't depend on how the soft keyboard delivers the letter typed next.
+ */
 function TermKeys({
   mods,
   onToggle,
@@ -482,20 +489,32 @@ function TermKeys({
 }) {
   const keep = (e: React.PointerEvent | React.MouseEvent): void => e.preventDefault()
   return (
-    <div className="term-keys" onPointerDown={keep} onMouseDown={keep}>
-      <button className={mods.ctrl ? 'on' : ''} onClick={() => onToggle('ctrl')}>
-        Ctrl
-      </button>
-      <button className={mods.alt ? 'on' : ''} onClick={() => onToggle('alt')}>
-        Alt
-      </button>
-      {KEYS.map((k) => (
-        <button key={k.label} onClick={() => onKey(k.seq)}>
-          {k.label}
+    <div className="term-keys-wrap" onPointerDown={keep} onMouseDown={keep}>
+      {mods.ctrl && (
+        <div className="term-keys combos" aria-label="Ctrl shortcuts">
+          {CTRL_COMBOS.map((c) => (
+            <button key={c.key} title={`Ctrl+${c.key}`} onClick={() => onKey(c.key.toLowerCase())}>
+              <b>^{c.key}</b>
+              <small>{c.hint}</small>
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="term-keys">
+        <button className={mods.ctrl ? 'on' : ''} onClick={() => onToggle('ctrl')}>
+          Ctrl
         </button>
-      ))}
-      <button onClick={onPaste}>Paste</button>
-      <button onClick={onFind}>Find</button>
+        <button className={mods.alt ? 'on' : ''} onClick={() => onToggle('alt')}>
+          Alt
+        </button>
+        {KEYS.map((k) => (
+          <button key={k.label} onClick={() => onKey(k.seq)}>
+            {k.label}
+          </button>
+        ))}
+        <button onClick={onPaste}>Paste</button>
+        <button onClick={onFind}>Find</button>
+      </div>
     </div>
   )
 }

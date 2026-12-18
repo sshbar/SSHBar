@@ -1689,3 +1689,101 @@ kbd {
     transition: none;
   }
 }
+
+/* ---------- remote desktop (VNC) ---------- */
+.desktop-pane {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.desktop-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-2);
+  flex: none;
+}
+.desktop-toolbar select {
+  padding: 4px 8px;
+}
+.desktop-title {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.desktop-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  background: #0d1016;
+}
+.desktop-screen {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+.desktop-error {
+  max-width: 520px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.desktop-login {
+  min-width: 300px;
+  align-items: stretch;
+  text-align: left;
+}
+.desktop-picker {
+  max-width: 760px;
+}
+.desktop-picker h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  margin: 0 0 6px;
+}
+.desktop-section {
+  margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.desktop-section .row {
+  align-items: flex-end;
+}
+.desktop-section > .row:first-of-type {
+  align-items: center;
+}
+.desktop-vmid {
+  width: 90px;
+}
+.desktop-port input {
+  width: 90px;
+}
+.desktop-last {
+  align-self: flex-start;
+}
+.desktop-keys {
+  flex: none;
+  position: relative;
+}
+/* the soft keyboard types into this; it is never seen */
+.desktop-kbd-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  padding: 0;
+  border: 0;
+  resize: none;
+  pointer-events: none;
+}

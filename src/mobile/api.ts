@@ -1,8 +1,9 @@
 // window.sshbar for the Android app: the same SSHbarApi the desktop UI uses, backed by the native
 // sshj bridge and app-private storage instead of Electron IPC.
 import type { SSHbarApi, Unsubscribe } from '../shared/api'
-import type { FileSyncStatus, PromptRequest, PromptResponse, SecretKind, SessionEvent, TransferInfo } from '../shared/types'
-import { Native, b64ToBytes } from './native'
+import type { FileSyncStatus, PromptRequest, PromptResponse, SecretKind, SessionEvent, StreamEnd, TransferInfo } from '../shared/types'
+import { Native, b64ToBytes, bytesToB64, nativeError } from './native'
+import { sanitizeStreamTarget } from '../shared/desktop'
 import { MobileHosts, MobileKnownHosts, MobileSettings, MobileSnippets } from './stores'
 import { MobileSession, type PromptInput } from './session'
 import { MobileFileSync } from './fileSync'
@@ -36,6 +37,8 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   const promptRequests = listeners<PromptRequest>()
   const promptCancels = listeners<string>()
   const transferEvents = listeners<TransferInfo>()
+  const streamData = listeners<[string, Uint8Array]>()
+  const streamEnd = listeners<[string, StreamEnd]>()
   const sessions = new Map<string, MobileSession>()
   const pending = new Map<string, { resolve: (r: PromptResponse) => void; sessionId?: string }>()
   const decoder = new TextDecoder()
@@ -79,6 +82,8 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   void Native.addListener('closed', (e) => sessionByNative(e.id)?.onNativeClosed(e.id, e.reason))
   void Native.addListener('execData', (e) => sessions.get(e.id)?.onExecData(e.execId, decoder.decode(b64ToBytes(e.data))))
   void Native.addListener('execClosed', (e) => sessions.get(e.id)?.onExecClosed(e.execId))
+  void Native.addListener('streamData', (e) => streamData.emit([e.streamId, b64ToBytes(e.data)]))
+  void Native.addListener('streamEnd', (e) => streamEnd.emit([e.streamId, { exitCode: e.exitCode, error: e.error }]))
   void Native.addListener('kbdPrompt', (e) => {
     const s = sessionByNative(e.id)?.sessionFor(e.id)
     const answer = s ? s.answerKeyboard(e.instruction, e.prompt, e.echo) : Promise.resolve(null)
@@ -227,6 +232,21 @@ export async function createMobileApi(): Promise<SSHbarApi> {
       startForward: notOnAndroid('Port forwarding'),
       stopForward: async () => undefined,
       onEvent: (cb) => sessionEvents.on(cb)
+    },
+
+    streams: {
+      open: async (sessionId, streamId, target) => {
+        const nativeId = sessions.get(sessionId)?.connectionId
+        if (!nativeId) throw new Error('This session is not connected')
+        const t = sanitizeStreamTarget(target)
+        await Native.streamOpen({ id: nativeId, streamId, ...t }).catch((e) => {
+          throw nativeError(e)
+        })
+      },
+      write: (streamId, data) => void Native.streamWrite({ streamId, data: bytesToB64(data) }).catch(() => undefined),
+      close: (streamId) => void Native.streamClose({ streamId }).catch(() => undefined),
+      onData: (cb) => streamData.on(([id, d]) => cb(id, d)),
+      onEnd: (cb) => streamEnd.on(([id, e]) => cb(id, e))
     },
 
     prompts: {

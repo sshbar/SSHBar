@@ -286,6 +286,11 @@ export class MobileSession {
     throw new Error('Could not decrypt the private key')
   }
 
+  /** Native connection id of the target host (streams are opened on it). */
+  get connectionId(): string | undefined {
+    return this.shellOpen && !this.closed ? this.nativeId : undefined
+  }
+
   // ---------- shell & stats ----------
 
   write(data: string): void {

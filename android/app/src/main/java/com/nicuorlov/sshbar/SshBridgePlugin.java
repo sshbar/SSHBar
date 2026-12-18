@@ -95,6 +95,20 @@ public class SshBridgePlugin extends Plugin {
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Map<String, Conn> conns = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<String>> kbdAnswers = new ConcurrentHashMap<>();
+    /** Raw byte streams (remote desktop): a command's stdin/stdout or a direct-tcpip channel. */
+    private final Map<String, Stream> streams = new ConcurrentHashMap<>();
+
+    private static final class Stream {
+        final String connId;
+        final java.io.Closeable channel;
+        final OutputStream out;
+
+        Stream(String connId, java.io.Closeable channel, OutputStream out) {
+            this.connId = connId;
+            this.channel = channel;
+            this.out = out;
+        }
+    }
 
     private static final class Conn {
         final SSHClient client;
@@ -798,10 +812,156 @@ public class SshBridgePlugin extends Plugin {
         call.resolve();
     }
 
+    /** Opens a raw byte stream: kind "exec" (command) or "tcp" (host/port reached from the server). */
+    @PluginMethod
+    public void streamOpen(PluginCall call) {
+        Conn c = conn(call);
+        if (c == null) return;
+        final String id = call.getString("id", "");
+        final String streamId = call.getString("streamId", "");
+        final String kind = call.getString("kind", "");
+        final String command = call.getString("command", "");
+        final String host = call.getString("host", "");
+        final int port = call.getInt("port", 0);
+        if (streamId.isEmpty() || streams.containsKey(streamId)) {
+            call.reject("Invalid stream id");
+            return;
+        }
+        pool.execute(() -> {
+            java.io.Closeable channel = null;
+            Integer exitCode = null;
+            final StringBuilder stderr = new StringBuilder();
+            Thread errReader = null;
+            try {
+                InputStream in;
+                if ("exec".equals(kind)) {
+                    Session s = c.client.startSession();
+                    channel = s;
+                    final Session.Command cmd = s.exec(command);
+                    in = cmd.getInputStream();
+                    streams.put(streamId, new Stream(id, s, cmd.getOutputStream()));
+                    final InputStream err = cmd.getErrorStream();
+                    errReader = new Thread(() -> {
+                        byte[] eb = new byte[1024];
+                        int en;
+                        try {
+                            while ((en = err.read(eb)) > 0) {
+                                synchronized (stderr) {
+                                    stderr.append(new String(eb, 0, en, StandardCharsets.UTF_8));
+                                    if (stderr.length() > 2000) stderr.delete(0, stderr.length() - 2000);
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    });
+                    errReader.start();
+                    call.resolve();
+                    pump(streamId, in);
+                    try {
+                        errReader.join(500);
+                    } catch (InterruptedException ignored) {
+                    }
+                    try {
+                        cmd.join(1, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {
+                    }
+                    exitCode = cmd.getExitStatus();
+                } else if ("tcp".equals(kind)) {
+                    DirectConnection dc = c.client.newDirectConnection(host, port);
+                    channel = dc;
+                    streams.put(streamId, new Stream(id, dc, dc.getOutputStream()));
+                    call.resolve();
+                    pump(streamId, dc.getInputStream());
+                } else {
+                    call.reject("Invalid stream kind");
+                    return;
+                }
+            } catch (Exception e) {
+                if (!streams.containsKey(streamId)) {
+                    call.reject(friendly(e, host.isEmpty() ? "server" : host, port));
+                    if (channel != null) {
+                        try {
+                            channel.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    return;
+                }
+                synchronized (stderr) {
+                    if (stderr.length() == 0 && e.getMessage() != null) stderr.append(e.getMessage());
+                }
+            }
+            streams.remove(streamId);
+            if (channel != null) {
+                try {
+                    channel.close();
+                } catch (Exception ignored) {
+                }
+            }
+            JSObject ev = new JSObject();
+            ev.put("streamId", streamId);
+            if (exitCode != null) ev.put("exitCode", exitCode);
+            synchronized (stderr) {
+                if (stderr.length() > 0) ev.put("error", stderr.toString());
+            }
+            notifyListeners("streamEnd", ev);
+        });
+    }
+
+    /** Forwards everything from `in` to the page until it ends. */
+    private void pump(String streamId, InputStream in) throws java.io.IOException {
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            JSObject ev = new JSObject();
+            ev.put("streamId", streamId);
+            ev.put("data", b64(buf, n));
+            notifyListeners("streamData", ev);
+        }
+    }
+
+    @PluginMethod
+    public void streamWrite(PluginCall call) {
+        Stream st = streams.get(call.getString("streamId", ""));
+        // runs on Capacitor's plugin thread, one call at a time, so the bytes keep their order
+        if (st != null) {
+            try {
+                st.out.write(Base64.decode(call.getString("data", ""), Base64.DEFAULT));
+                st.out.flush();
+            } catch (Exception ignored) {
+            }
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void streamClose(PluginCall call) {
+        final Stream st = streams.get(call.getString("streamId", ""));
+        if (st != null) {
+            pool.execute(() -> {
+                try {
+                    st.channel.close();
+                } catch (Exception ignored) {
+                }
+            });
+        }
+        call.resolve();
+    }
+
     @PluginMethod
     public void sshClose(PluginCall call) {
-        Conn c = conns.remove(call.getString("id", ""));
-        if (c != null) pool.execute(() -> closeQuietly(c));
+        final String id = call.getString("id", "");
+        Conn c = conns.remove(id);
+        if (c != null) {
+            for (Stream st : streams.values()) {
+                if (!st.connId.equals(id)) continue;
+                try {
+                    st.out.close();
+                } catch (Exception ignored) {
+                }
+            }
+            pool.execute(() -> closeQuietly(c));
+        }
         call.resolve();
     }
 

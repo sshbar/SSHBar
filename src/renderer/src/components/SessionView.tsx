@@ -1,9 +1,10 @@
-import { ArrowRightLeft, Braces, FolderOpen, LoaderCircle, Pencil, RotateCw, SquareTerminal, TriangleExclamationPoint, Unplug } from 'lucide-react'
+import { ArrowRightLeft, Braces, FolderOpen, LoaderCircle, MonitorPlay, Pencil, RotateCw, SquareTerminal, TriangleExclamationPoint, Unplug } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useStore } from '../store'
 import { TerminalPane } from './TerminalPane'
 import { FileManager } from './FileManager'
 import { PortsPanel } from './PortsPanel'
+import { DesktopPane } from './DesktopPane'
 import { api } from '../api'
 
 /** Seconds until `at`, ticking down once a second. */
@@ -50,6 +51,9 @@ export function SessionView({ id, visible }: { id: string; visible: boolean }) {
               </button>
             </>
           )}
+          <button className={s.view === 'desktop' ? 'on' : ''} onClick={() => setView(id, 'desktop')} disabled={!connected && !s.desktopOpened}>
+            <MonitorPlay size={14} /> Desktop
+          </button>
         </div>
         <div className="session-title">
           <b>{s.label}</b> <span className="muted">{s.subtitle}</span>
@@ -84,6 +88,12 @@ export function SessionView({ id, visible }: { id: string; visible: boolean }) {
         {s.filesOpened && (
           <div className="pane-stack" style={{ display: s.view === 'files' ? 'flex' : 'none' }}>
             <FileManager sessionId={id} connected={connected} />
+          </div>
+        )}
+
+        {s.desktopOpened && (
+          <div className="pane-stack" style={{ display: s.view === 'desktop' ? 'flex' : 'none' }}>
+            <DesktopPane sessionId={id} connected={connected} visible={visible && s.view === 'desktop'} />
           </div>
         )}
 

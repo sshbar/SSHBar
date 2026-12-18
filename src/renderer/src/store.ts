@@ -5,7 +5,7 @@ import { api } from './api'
 import { disposeTerminal, pushTerminalData, terminalControls } from './terminalBus'
 import { errorText } from './format'
 
-export type SessionView = 'terminal' | 'files' | 'ports'
+export type SessionView = 'terminal' | 'files' | 'ports' | 'desktop'
 
 export interface SessionState {
   id: string
@@ -19,6 +19,8 @@ export interface SessionState {
   netHistory: { rx: number; tx: number }[]
   view: SessionView
   filesOpened: boolean
+  /** the remote desktop viewer was opened: keep it (and its connection) while other views show */
+  desktopOpened: boolean
   forwards: ForwardState[]
   /** automatic reconnection after a dropped connection: `at` is when the next try starts (0 = trying now) */
   retry?: { attempt: number; at: number }
@@ -226,6 +228,7 @@ export const useStore = create<State>((set, get) => ({
         netHistory: [],
         view: 'terminal',
         filesOpened: false,
+        desktopOpened: false,
         forwards: []
       }
       set({ sessions: { ...get().sessions, [id]: s }, tabs: [...get().tabs, id], active: id })
@@ -321,7 +324,7 @@ export const useStore = create<State>((set, get) => ({
   setView(sessionId, view) {
     const s = get().sessions[sessionId]
     if (!s) return
-    set({ sessions: { ...get().sessions, [sessionId]: { ...s, view, filesOpened: s.filesOpened || view === 'files' } } })
+    set({ sessions: { ...get().sessions, [sessionId]: { ...s, view, filesOpened: s.filesOpened || view === 'files', desktopOpened: s.desktopOpened || view === 'desktop' } } })
   },
 
   setForwards(sessionId, forwards) {

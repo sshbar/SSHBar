@@ -95,7 +95,8 @@ export function restartSoftKeyboard(container: HTMLElement): void {
   ta.focus({ preventScroll: true })
 }
 
-export function enableSoftKeyboardInput(container: HTMLElement, send: (d: string) => void): () => void {
+/** `textareaSelector`: the input inside `container` the keyboard types into (xterm.js's by default). */
+export function enableSoftKeyboardInput(container: HTMLElement, send: (d: string) => void, textareaSelector = '.xterm-helper-textarea'): () => void {
   let composing = false
   let sent = ''
   // after restartSoftKeyboard: the word being composed was abandoned, ignore its last events
@@ -103,7 +104,7 @@ export function enableSoftKeyboardInput(container: HTMLElement, send: (d: string
   // A real key is down (hardware keyboard, `adb shell input`): xterm.js types it itself. Handling the
   // input event it also causes would type it a second time (that is how spaces got doubled).
   let realKey = false
-  const textarea = (): HTMLTextAreaElement | null => container.querySelector('.xterm-helper-textarea')
+  const textarea = (): HTMLTextAreaElement | null => container.querySelector(textareaSelector)
 
   const sync = (text: string): void => {
     let i = 0

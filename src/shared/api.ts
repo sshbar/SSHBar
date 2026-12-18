@@ -22,6 +22,8 @@ import type {
   SecretBackendInfo,
   SecretKind,
   SessionEvent,
+  StreamEnd,
+  StreamTarget,
   Snippet,
   SnippetInput,
   Settings,
@@ -114,6 +116,16 @@ export interface SSHbarApi {
     startForward(sessionId: string, forward: PortForward): Promise<ForwardState>
     stopForward(sessionId: string, forwardId: string): Promise<void>
     onEvent(cb: (ev: SessionEvent) => void): Unsubscribe
+  }
+
+  /** Raw byte streams over a connected session (see StreamTarget). The caller picks the stream id
+   *  (a UUID) so it can listen before any data arrives. */
+  streams: {
+    open(sessionId: string, streamId: string, target: StreamTarget): Promise<void>
+    write(streamId: string, data: Uint8Array): void
+    close(streamId: string): void
+    onData(cb: (streamId: string, data: Uint8Array) => void): Unsubscribe
+    onEnd(cb: (streamId: string, end: StreamEnd) => void): Unsubscribe
   }
 
   prompts: {

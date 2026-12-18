@@ -70,11 +70,17 @@ export interface SshBridgePlugin {
   sshExec(o: { id: string; execId: string; command: string }): Promise<void>
   sshExecClose(o: { id: string; execId: string }): Promise<void>
   sshClose(o: { id: string }): Promise<void>
+  /** Raw byte streams over connection `id` (remote desktop); data is base64 both ways */
+  streamOpen(o: { id: string; streamId: string; kind: 'exec' | 'tcp'; command?: string; host?: string; port?: number }): Promise<void>
+  streamWrite(o: { streamId: string; data: string }): Promise<void>
+  streamClose(o: { streamId: string }): Promise<void>
 
   addListener(event: 'data', cb: (e: { id: string; data: string }) => void): Promise<PluginListenerHandle>
   addListener(event: 'closed', cb: (e: { id: string; reason: string }) => void): Promise<PluginListenerHandle>
   addListener(event: 'execData', cb: (e: { id: string; execId: string; data: string }) => void): Promise<PluginListenerHandle>
   addListener(event: 'execClosed', cb: (e: { id: string; execId: string }) => void): Promise<PluginListenerHandle>
+  addListener(event: 'streamData', cb: (e: { streamId: string; data: string }) => void): Promise<PluginListenerHandle>
+  addListener(event: 'streamEnd', cb: (e: { streamId: string; exitCode?: number; error?: string }) => void): Promise<PluginListenerHandle>
   addListener(event: 'kbdPrompt', cb: (e: KbdPromptEvent) => void): Promise<PluginListenerHandle>
 }
 
@@ -85,6 +91,12 @@ export function b64ToBytes(b64: string): Uint8Array {
   const out = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
   return out
+}
+
+export function bytesToB64(b: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode(...b.subarray(i, i + 0x8000))
+  return btoa(bin)
 }
 
 export function nativeError(e: unknown): Error & { code?: string } {

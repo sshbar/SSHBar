@@ -259,6 +259,19 @@ export type SessionEvent =
   | { type: 'closed'; sessionId: string; reason?: string; lost?: boolean }
   | { type: 'forwards'; sessionId: string; forwards: ForwardState[] }
 
+/**
+ * A raw byte stream over a session's SSH connection (the remote desktop viewer runs on one):
+ * a command's stdin/stdout, or a TCP connection opened from the server (like `ssh -W`).
+ */
+export type StreamTarget = { kind: 'exec'; command: string } | { kind: 'tcp'; host: string; port: number }
+
+export interface StreamEnd {
+  /** exec: the command's exit status, when it reported one */
+  exitCode?: number
+  /** exec: the end of what the command wrote to stderr; tcp: why the connection could not be opened */
+  error?: string
+}
+
 /** Progress of a remote file opened in the local editor. */
 export interface EditEvent {
   sessionId: string
