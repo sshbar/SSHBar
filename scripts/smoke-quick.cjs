@@ -32,8 +32,16 @@ const log = (...a) => console.log('[ui]', ...a)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // ---- a tiny SSH server: key login, an echoing shell, records agent-forwarding requests ----
-const hostKey = utils.generateKeyPairSync('ed25519')
-const userKey = utils.generateKeyPairSync('ed25519')
+// ssh2 drops a leading zero byte from the public key about 1 time in 256 and writes a key its own
+// parser rejects ("Malformed OpenSSH private key"): keep generating until the key reads back.
+const goodKeyPair = () => {
+  for (;;) {
+    const kp = utils.generateKeyPairSync('ed25519')
+    if (!(utils.parseKey(kp.private) instanceof Error)) return kp
+  }
+}
+const hostKey = goodKeyPair()
+const userKey = goodKeyPair()
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sshbar-ui-'))
 const keyFile = path.join(dataDir, 'id_test')
 fs.writeFileSync(keyFile, userKey.private, { mode: 0o600 })

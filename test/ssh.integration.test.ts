@@ -16,6 +16,16 @@ import { TransferManager } from '../src/main/transfers'
 import { DEFAULT_SETTINGS } from '../src/shared/defaults'
 import type { ProtonPass } from '../src/main/protonpass'
 
+/** An ed25519 private key the server doesn't know. ssh2 drops a leading zero byte from the public key
+ *  about 1 time in 256 and writes a key its own parser rejects, so keep generating until it reads back. */
+async function goodKeyPair(): Promise<string> {
+  const { utils } = await import('ssh2')
+  for (;;) {
+    const kp = utils.generateKeyPairSync('ed25519')
+    if (!(utils.parseKey(kp.private) instanceof Error)) return kp.private
+  }
+}
+
 const KEYDIR = process.env.SSHBAR_IT_KEYDIR
 const PORT = Number(process.env.SSHBAR_IT_PORT ?? 2222)
 const USER = process.env.SSHBAR_IT_USER ?? 'tester'
@@ -181,9 +191,7 @@ d('SSH session against a real server', () => {
   it('reports a rejected key clearly', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sb-k-'))
     // a valid-format key that the server does not know: re-use the encrypted key's format via ssh2
-    const { utils } = await import('ssh2')
-    const kp = utils.generateKeyPairSync('ed25519')
-    writeFileSync(join(dir, 'k'), kp.private)
+    writeFileSync(join(dir, 'k'), await goodKeyPair())
     const t = harness({ auth: { method: 'key', key: { source: 'file', path: join(dir, 'k') } } as Host['auth'] }, [
       (req) => (expect(req.kind === 'credentials' && req.message).toMatch(/did not accept the SSH key/), { ok: false })
     ])
@@ -193,9 +201,8 @@ d('SSH session against a real server', () => {
   })
 
   it('falls back to a password when the key is rejected', async () => {
-    const { utils } = await import('ssh2')
     const dir = mkdtempSync(join(tmpdir(), 'sb-k-'))
-    writeFileSync(join(dir, 'k'), utils.generateKeyPairSync('ed25519').private)
+    writeFileSync(join(dir, 'k'), await goodKeyPair())
     const t = harness({ auth: { method: 'key', key: { source: 'file', path: join(dir, 'k') } } as Host['auth'] }, [
       () => ({ ok: true, values: [PASSWORD] })
     ])
