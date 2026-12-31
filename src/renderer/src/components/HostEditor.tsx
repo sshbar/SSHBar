@@ -84,6 +84,7 @@ export function HostEditor({ initial }: { initial: HostInput }) {
   // On the phone, Proton Pass / key files / agents don't exist: only show those choices for hosts that
   // already use them (synced from a computer) so their shared settings stay intact.
   const mobile = api.platform === 'android'
+  const phoneKey = mobile && h.auth.method === 'key' && h.auth.key.source !== 'local'
   const keepIf = <T extends { value: string }>(opts: T[], current: string, desktopOnly: string[]): T[] =>
     mobile ? opts.filter((o) => !desktopOnly.includes(o.value) || o.value === current).map((o) => (desktopOnly.includes(o.value) ? { ...o, disabled: true } : o)) : opts
 
@@ -111,11 +112,15 @@ export function HostEditor({ initial }: { initial: HostInput }) {
     if (!Number.isInteger(h.port) || h.port < 1 || h.port > 65535) return 'Port must be between 1 and 65535'
     const a = h.auth
     if (a.method === 'password') {
-      if (a.password.source === 'local' && !password && !has.password) return 'Enter the password to save on this device'
+      if (a.password.source === 'local' && !password && (!has.password || (mobile && initial.auth.password.source !== 'local'))) {
+        return 'Enter the password to save on this device'
+      }
       if (a.password.source === 'protonpass' && !a.password.itemId) return 'Choose a Proton Pass login item'
     }
     if (a.method === 'key') {
-      if (a.key.source === 'local' && !keyText.trim() && !has.key) return 'Paste the private key to save on this device'
+      if (a.key.source === 'local' && !keyText.trim() && (!has.key || (mobile && initial.auth.key.source !== 'local'))) {
+        return 'Paste the private key to save on this device'
+      }
       if (!mobile) {
         if (a.key.source === 'file' && !a.key.path.trim()) return 'Choose a private key file'
         if (a.key.source === 'protonpass' && !a.key.itemId) return 'Choose a Proton Pass SSH key item'
@@ -146,10 +151,17 @@ export function HostEditor({ initial }: { initial: HostInput }) {
         passphrase: a.method === 'key' && a.passphrase.source === 'local'
       }
       if (want.password && password) await api.secrets.set(saved.id, 'password', password)
-      // on the phone a pasted key is stored on the device and used whatever the host's shared key source is
-      if (mobile && a.method === 'key') want.key = want.key || !!keyText.trim() || has.key
-      if (want.key && keyText.trim()) await api.secrets.set(saved.id, 'key', keyText.trim() + '\n')
-      if (want.passphrase && passphrase) await api.secrets.set(saved.id, 'passphrase', passphrase)
+      if (phoneKey) {
+        want.key = true
+        want.passphrase = true
+      }
+      if (want.key && keyText.trim()) await api.secrets.set(saved.id, 'key', keyText.trim() + '\n', phoneKey)
+      if (want.passphrase && passphrase) await api.secrets.set(saved.id, 'passphrase', passphrase, phoneKey)
+      // A login saved from a prompt can be present even if its shared source is unchanged.
+      if (mobile && a.method === initial.auth.method) {
+        if (a.method === 'password' && a.password.source === initial.auth.password.source) want.password = true
+        if (a.method === 'key' && a.passphrase.source === initial.auth.passphrase.source) want.passphrase = true
+      }
       // drop secrets that are no longer used, so nothing lingers on disk
       for (const k of ['password', 'key', 'passphrase'] as SecretKind[]) {
         if (!want[k] && has[k]) await api.secrets.remove(saved.id, k)
@@ -265,14 +277,16 @@ export function HostEditor({ initial }: { initial: HostInput }) {
                 autoComplete="new-password"
               />
             )}
-            {a.password.source === 'protonpass' && (
+            {!mobile && a.password.source === 'protonpass' && (
               <ProtonPassPicker
                 type="login"
                 value={a.password.itemId ? a.password : null}
                 onChange={(r) => setAuth('password', { source: 'protonpass', ...r })}
               />
             )}
-            {a.password.source === 'prompt' && <p className="muted small">You will be asked for the password on each connection.</p>}
+            {mobile && a.password.source !== 'local' && has.password ? (
+              <p className="muted small">This phone uses a password saved during login. It stays on this phone.</p>
+            ) : a.password.source === 'prompt' && <p className="muted small">You will be asked for the password on each connection.</p>}
           </div>
         )}
 
@@ -283,6 +297,12 @@ export function HostEditor({ initial }: { initial: HostInput }) {
               <Segmented<KeySource>
                 value={a.key.source}
                 onChange={(v) => {
+                  // A value pasted under the phone-only promise needs fresh input
+                  // before it can be used as a shareable credential.
+                  if (phoneKey && v === 'local') {
+                    setKeyText('')
+                    setPassphrase('')
+                  }
                   if (v === 'file') setAuth('key', { source: 'file', path: '' })
                   else if (v === 'local') setAuth('key', { source: 'local' })
                   else setAuth('key', { source: 'protonpass', shareId: '', itemId: '' })
@@ -303,7 +323,7 @@ export function HostEditor({ initial }: { initial: HostInput }) {
                 <p className="muted small">
                   On your computer this host uses{' '}
                   {a.key.source === 'file' ? <code>{a.key.path || 'a key file'}</code> : <>the Proton Pass key “{a.key.title || 'SSH key'}”</>}. Paste a
-                  private key to use on this phone: it is stored encrypted here only, and the computer keeps its own setting.
+                  private key to use on this phone. The key and its passphrase stay encrypted on this phone, even when credential sync is on.
                 </p>
                 <textarea
                   className="mono"
@@ -353,17 +373,17 @@ export function HostEditor({ initial }: { initial: HostInput }) {
                   onChange={(r) => setAuth('key', { source: 'protonpass', ...r })}
                 />
                 <p className="muted small">
-                  The key is fetched from Proton Pass when you connect and kept in memory only. A custom field named “passphrase” on the item is used
-                  automatically.
+                  SSHbar fetches the key when you connect. If you enable sharing with phones, SSHbar also copies it into your encrypted sync file.
+                  A custom field named “passphrase” on the item is used automatically.
                 </p>
               </>
             )}
 
             <div className="field">
-              <span>Passphrase (encrypted keys only)</span>
-              {credSource(a.passphrase, 'passphrase', (r) => setAuth('passphrase', r), 'Ask if needed')}
+              <span>{phoneKey ? 'Passphrase for this phone (optional)' : 'Passphrase (encrypted keys only)'}</span>
+              {!phoneKey && credSource(a.passphrase, 'passphrase', (r) => setAuth('passphrase', r), 'Ask if needed')}
             </div>
-            {a.passphrase.source === 'local' && (
+            {(phoneKey || a.passphrase.source === 'local') && (
               <input
                 type="password"
                 value={passphrase}
@@ -372,7 +392,7 @@ export function HostEditor({ initial }: { initial: HostInput }) {
                 autoComplete="new-password"
               />
             )}
-            {a.passphrase.source === 'protonpass' && (
+            {!mobile && a.passphrase.source === 'protonpass' && (
               <ProtonPassPicker
                 type="login"
                 value={a.passphrase.itemId ? a.passphrase : null}
@@ -380,6 +400,10 @@ export function HostEditor({ initial }: { initial: HostInput }) {
               />
             )}
           </div>
+        )}
+
+        {mobile && ((a.method === 'password' && a.password.source === 'local') || (a.method === 'key' && a.key.source === 'local')) && (
+          <p className="muted small">Credentials entered here can sync with your other devices when you include saved passwords and keys in your encrypted sync file.</p>
         )}
 
         {a.method === 'agent' && (

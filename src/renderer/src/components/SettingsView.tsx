@@ -123,7 +123,7 @@ export function SettingsView() {
         <>
           <Section
             title="Proton Pass"
-            desc="SSHbar talks to the Proton Pass CLI to fetch passwords and SSH keys on demand. Nothing fetched is written to disk."
+            desc="SSHbar fetches passwords and SSH keys on demand through the Proton Pass CLI. It keeps them in memory unless you turn on sharing with phones for your encrypted sync file."
           >
             <div className="row gap wrap">
               <label className="field grow">
@@ -196,7 +196,7 @@ export function SettingsView() {
 
           <Section
             title="Sync hosts through Proton Pass"
-            desc="Keeps your host list in an end-to-end encrypted Proton Pass note (“SSHbar Sync”) so every device sees the same connections. Only host details and references are synced — never passwords or keys saved on this device."
+            desc="The encrypted “SSHbar Sync” note stores host details, snippets and credential references. It leaves out saved passwords and keys."
           >
             <label className="check">
               <input
@@ -348,7 +348,7 @@ export function SettingsView() {
       {api.platform !== 'android' && (
         <Section
           title="Editing remote files"
-          desc="In the file manager, select a remote file and press Edit. It opens on this computer, and every save goes back to the server."
+          desc="Select a remote file and press Edit to open it on this computer. SSHbar uploads your saves and keeps a local copy for recovery if it cannot confirm an upload."
         >
           <label className="field">
             <span>Editor</span>

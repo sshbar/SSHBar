@@ -188,3 +188,35 @@ describe('localfs, remoteEdit, stats, termix, jsonFile', () => {
     expect(readJsonSync(f, { version: 1, hosts: [] })).toEqual({ version: 1, hosts: [] })
   })
 })
+
+it('keeps an existing destination when a replacement download is cancelled before writing', async () => {
+  const { TransferManager } = await import('../src/main/transfers')
+  const dir = mkdtempSync(join(tmpdir(), 'sb-replace-'))
+  const dst = join(dir, 'file.txt')
+  writeFileSync(dst, 'original')
+  let started = false
+  let cancelled = false
+  let fail: ((err: Error) => void) | undefined
+  const channel = {
+    on: () => undefined,
+    stat: (_path: string, cb: (err: null, st: unknown) => void) => cb(null, { mode: 0o100644, size: 10 }),
+    fastGet: (_src: string, _dst: string, _opts: unknown, cb: (err: Error) => void) => {
+      started = true
+      fail = cb
+    },
+    end: () => {
+      const done = fail
+      fail = undefined
+      done?.(new Error('channel closed'))
+    }
+  }
+  const tm = new TransferManager(
+    () => ({ openSftp: async () => channel }) as unknown as import('../src/main/ssh/session').SshSession,
+    (event) => { if (event.state === 'cancelled') cancelled = true }
+  )
+  const [job] = tm.enqueue('s1', 'download', ['/remote/file.txt'], dir, { replaceNames: ['file.txt'] })
+  await vi.waitFor(() => expect(started).toBe(true))
+  tm.cancel(job)
+  await vi.waitFor(() => expect(cancelled).toBe(true))
+  expect(await fs.readFile(dst, 'utf8').catch(() => undefined)).toBe('original')
+})

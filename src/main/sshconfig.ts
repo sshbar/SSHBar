@@ -2,8 +2,9 @@ import { readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { HostInput, PortForward } from '../shared/types'
+import type { Host, HostInput, PortForward } from '../shared/types'
 import { emptyHost } from '../shared/defaults'
+import { sanitizeHost } from '../shared/hostModel'
 
 interface Block {
   patterns: string[]
@@ -24,8 +25,30 @@ function matches(patterns: string[], alias: string): boolean {
   return ok
 }
 
-function unquote(v: string): string {
-  return v.replace(/^"(.*)"$/, '$1')
+/** A # starts a comment only at the beginning of an unquoted argument. Keep
+ * backslashes in paths unless they escape whitespace, a quote or a backslash. */
+function configArgs(value: string): string[] {
+  const args: string[] = []
+  let quote = ''
+  let word = ''
+  let started = false
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i]
+    if (!started && c === '#') break
+    if (!quote && /\s/.test(c)) {
+      if (started) args.push(word)
+      started = false
+      word = ''
+      continue
+    }
+    started = true
+    if (c === '\\' && /[\s'"\\]/.test(value[i + 1] ?? '')) word += value[++i]
+    else if (c === quote) quote = ''
+    else if (!quote && (c === '"' || c === "'")) quote = c
+    else word += c
+  }
+  if (started) args.push(word)
+  return args
 }
 
 /** Parse OpenSSH client config text into blocks (Include is resolved; Match blocks are skipped). */
@@ -38,15 +61,17 @@ export function parseSshConfig(text: string, baseDir = join(homedir(), '.ssh'), 
     const m = /^(\S+?)(?:\s*=\s*|\s+)(.*)$/.exec(line)
     if (!m) continue
     const key = m[1].toLowerCase()
-    const value = m[2].trim()
+    const args = configArgs(m[2])
     if (key === 'host') {
-      cur = { patterns: value.split(/\s+/).map(unquote), options: [] }
+      cur = { patterns: args.filter(Boolean), options: [] }
       blocks.push(cur)
     } else if (key === 'match') {
+      // Report the skipped block in the preview without keeping Match exec commands.
+      blocks.push({ patterns: [], options: [['Match', '']] })
       cur = null
     } else if (key === 'include' && cur !== null && depth < 5) {
-      const tokens = value.match(/"[^"]*"|\S+/g)?.map(unquote) ?? []
-      for (const inc of tokens) {
+      for (const inc of args) {
+        if (!inc) continue
         const path = isAbsolute(inc)
           ? inc
           : inc === '~' || inc.startsWith('~/') || inc.startsWith('~\\')
@@ -84,8 +109,8 @@ export function parseSshConfig(text: string, baseDir = join(homedir(), '.ssh'), 
           }
         }
       }
-    } else if (cur) {
-      cur.options.push([key, unquote(value)])
+    } else if (cur && args.length) {
+      cur.options.push([m[1], args.join(' ')])
     }
   }
   return blocks
@@ -124,7 +149,12 @@ export function proxyJumpAlias(value: string | undefined): string | undefined {
   return value.replace(/^[^@]*@/, '').replace(/:\d+$/, '')
 }
 
-export function hostsFromSshConfig(blocks: Block[], env: { hasAgent: boolean; defaultKey?: string }): ImportedHost[] {
+interface ImportEnvironment {
+  hasAgent: boolean
+  defaultKey?: string
+}
+
+export function hostsFromSshConfig(blocks: Block[], env: ImportEnvironment): ImportedHost[] {
   const aliases: string[] = []
   for (const b of blocks) {
     for (const p of b.patterns) {
@@ -137,7 +167,8 @@ export function hostsFromSshConfig(blocks: Block[], env: { hasAgent: boolean; de
     const forwards: PortForward[] = []
     for (const b of blocks) {
       if (!matches(b.patterns, alias)) continue
-      for (const [k, v] of b.options) {
+      for (const [name, v] of b.options) {
+        const k = name.toLowerCase()
         // forwards accumulate (every matching line applies); everything else is first-match-wins
         if (k === 'localforward' || k === 'remoteforward' || k === 'dynamicforward') {
           const f = parseForward(k, v)
@@ -156,26 +187,90 @@ export function hostsFromSshConfig(blocks: Block[], env: { hasAgent: boolean; de
     // Mirror what `ssh` would do: explicit IdentityFile, else the agent, else a default key, else password.
     const identity = opts.get('identityfile')
     const agentSock = opts.get('identityagent')
-    if (identity) {
+    if (identity && identity.toLowerCase() !== 'none') {
       h.auth.method = 'key'
       h.auth.key = { source: 'file', path: identity }
     } else if (agentSock && agentSock.toLowerCase() !== 'none') {
       h.auth.method = 'agent'
       h.auth.agent = agentSock === 'SSH_AUTH_SOCK' ? 'system' : 'custom'
       h.auth.agentSocket = agentSock === 'SSH_AUTH_SOCK' ? '' : agentSock
-    } else if (env.hasAgent) {
+    } else if (!agentSock && env.hasAgent) {
       h.auth.method = 'agent'
       h.auth.agent = 'system'
-    } else if (env.defaultKey) {
+    } else if (!identity && env.defaultKey) {
       h.auth.method = 'key'
       h.auth.key = { source: 'file', path: env.defaultKey }
     }
     const notes: string[] = []
     const jumpAlias = proxyJumpAlias(opts.get('proxyjump'))
-    if (opts.has('proxyjump') && !jumpAlias) notes.push(`ProxyJump ${opts.get('proxyjump')} (multi-hop chains must be set up host by host)`)
-    if (opts.has('proxycommand')) notes.push(`ProxyCommand ${opts.get('proxycommand')} (not supported)`)
+    if (opts.get('proxyjump')?.includes(',')) notes.push(`ProxyJump ${opts.get('proxyjump')} (multi-hop chains must be set up host by host)`)
+    if (opts.has('proxycommand')) notes.push('ProxyCommand is unsupported. Configure a jump host if needed.')
     h.notes = notes.join('\n')
     out.push({ ...h, jumpAlias })
   }
   return out
+}
+
+const supported = new Set(['hostname', 'port', 'user', 'forwardagent', 'identityfile', 'identityagent', 'proxyjump', 'localforward', 'remoteforward', 'dynamicforward'])
+
+/** Resolve aliases and jump references once, so confirmation saves exactly the hosts shown. */
+export function planSshConfigImport(blocks: Block[], existing: Host[], env: ImportEnvironment) {
+  const additions: Host[] = []
+  const duplicates: string[] = []
+  const invalid: string[] = []
+  const unsupported = new Map<string, string>()
+  for (const block of blocks) {
+    for (const [name, value] of block.options) {
+      const key = name.toLowerCase()
+      if (!supported.has(key) || (key === 'proxyjump' && value.includes(','))) unsupported.set(key, name)
+    }
+  }
+  // Block zero is the implicit global default. Only show patterns actually written in the file.
+  const patterns = new Set(blocks.slice(1).flatMap((b) => b.patterns.filter((p) => /[*?!]/.test(p))))
+  const idByAlias = new Map(existing.map((h) => [h.label.toLowerCase(), h.id]))
+  const endpoint = (h: Host): string => JSON.stringify([h.hostname.toLowerCase(), h.port, h.username])
+  const ids = new Map(existing.map((h) => [endpoint(h), h.id]))
+  const jumps = new Map<Host, string>()
+  for (const input of hostsFromSshConfig(blocks, env)) {
+    let h: Host
+    try {
+      h = sanitizeHost(input)
+    } catch {
+      invalid.push(input.label)
+      continue
+    }
+    const key = endpoint(h)
+    const duplicate = ids.get(key)
+    idByAlias.set(input.label.toLowerCase(), duplicate ?? h.id)
+    if (duplicate) {
+      duplicates.push(input.label)
+      continue
+    }
+    ids.set(key, h.id)
+    additions.push(h)
+    if (input.jumpAlias) jumps.set(h, input.jumpAlias)
+  }
+  for (const [host, alias] of jumps) {
+    const id = idByAlias.get(alias.toLowerCase())
+    if (id && id !== host.id) host.jumpHostId = id
+    else {
+      unsupported.set('proxyjump', 'ProxyJump')
+      host.notes = [host.notes, `ProxyJump ${alias} (no matching jump host)`].filter(Boolean).join('\n')
+    }
+  }
+
+  // Limit the native dialog to short lists of names. Never include option values.
+  const lines: string[] = []
+  const summarize = (title: string, names: string[]): void => {
+    if (!names.length) return
+    const shown = names.slice(0, 5).map((n) => n.replace(/[\x00-\x1f]/g, ' ').slice(0, 48))
+    const more = names.length - shown.length
+    lines.push(`${title} (${names.length}) — ${shown.join(', ')}${more ? ` and ${more} more` : ''}`)
+  }
+  summarize('New hosts', additions.map((h) => h.label))
+  summarize('Skipped duplicates', duplicates)
+  summarize('Skipped invalid hosts', invalid)
+  summarize('Patterns used only as rules', [...patterns])
+  summarize('Unsupported settings', [...unsupported.values()])
+  return { additions, skipped: duplicates.length + invalid.length, detail: lines.join('\n\n') }
 }

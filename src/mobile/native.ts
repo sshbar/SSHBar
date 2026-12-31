@@ -41,6 +41,7 @@ export interface SshBridgePlugin {
   secureGet(o: { key: string }): Promise<{ value: string | null; unreadable?: boolean }>
   secureSet(o: { key: string; value: string }): Promise<void>
   secureRemove(o: { key: string }): Promise<void>
+  isolatePhoneSecrets(o: { keys: string[] }): Promise<void>
   clipboardRead(): Promise<{ text: string }>
   clipboardWrite(o: { text: string }): Promise<void>
   openUrl(o: { url: string }): Promise<void>

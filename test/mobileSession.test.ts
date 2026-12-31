@@ -9,6 +9,7 @@ import { sanitizeHost } from '../src/shared/hostModel'
 
 type Call = { method: string; args: Record<string, unknown> }
 const calls: Call[] = []
+const nativeEvents = new Map<string, (event: unknown) => void>()
 let script: Record<string, (args: Record<string, unknown>) => unknown> = {}
 
 vi.mock('../src/mobile/native', () => {
@@ -19,7 +20,11 @@ vi.mock('../src/mobile/native', () => {
     return f(args)
   }
   return {
-    Native: new Proxy({}, { get: (_t, prop: string) => handler(prop) }),
+    Native: new Proxy({}, {
+      get: (_t, prop: string) => prop === 'addListener'
+        ? async (name: string, cb: (e: unknown) => void) => nativeEvents.set(name, cb)
+        : handler(prop)
+    }),
     nativeError: (e: unknown) => (e instanceof Error ? e : new Error(String(e))),
     b64ToBytes: (s: string) => new TextEncoder().encode(atob(s))
   }
@@ -69,8 +74,43 @@ const methods = () => calls.map((c) => c.method)
 
 beforeEach(() => {
   calls.length = 0
+  nativeEvents.clear()
   script = { sshOpen: () => KEY, sshKeyInfo: () => ({ valid: true, needsPassphrase: false }) }
   vi.stubGlobal('localStorage', undefined)
+})
+
+it('routes events and streams to the active attempt while keeping the tab id stable', async () => {
+  const { createMobileApi } = await import('../src/mobile/api')
+  vi.stubGlobal('document', { addEventListener: () => undefined, visibilityState: 'hidden' })
+  script.secureGet = () => ({ value: null })
+  script.sshAuthPassword = () => ok
+  const api = await createMobileApi()
+  const host = await api.hosts.save(sanitizeHost({ hostname: 'app.example', username: 'ops' }))
+  const events: SessionEvent[] = []
+  api.ssh.onEvent((ev) => events.push(ev))
+  api.prompts.onRequest((p) => api.prompts.respond(p.id, { ok: true, remember: true, values: ['local login'] }))
+  const connect = async () => {
+    events.length = 0
+    await api.ssh.open(host.id, 80, 24, 'tab')
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ status: 'connected', sessionId: 'tab' })))
+    return calls.filter((c) => c.method === 'sshExec').at(-1)!.args
+  }
+  const previous = await connect()
+  expect(calls.find((c) => c.method === 'secureSet')?.args.key).toEqual(`phone:${host.id}:password`)
+  await api.ssh.close('tab')
+  const active = await connect()
+  expect(active.id).not.toEqual(previous.id)
+  nativeEvents.get('data')!({ id: previous.id, data: btoa('old') })
+  nativeEvents.get('closed')!({ id: previous.id, reason: 'late' })
+  nativeEvents.get('execClosed')!(previous)
+  expect(events.some((e) => ['data', 'closed', 'stats'].includes(e.type))).toBe(false)
+  nativeEvents.get('data')!({ id: active.id, data: btoa('current') })
+  expect(events.at(-1)).toMatchObject({ type: 'data', sessionId: 'tab', data: new TextEncoder().encode('current') })
+  nativeEvents.get('execClosed')!(active)
+  expect(events.at(-1)).toMatchObject({ type: 'stats', sessionId: 'tab' })
+  await api.streams.open('tab', 'stream', { kind: 'tcp', host: 'localhost', port: 5900 })
+  expect(calls.find((c) => c.method === 'streamOpen')?.args.id).toBe(active.id)
+  await api.ssh.close('tab')
 })
 
 describe('mobile session: host keys', () => {
@@ -185,7 +225,8 @@ describe('mobile session: jump hosts and stats', () => {
     expect(opens[1]).toMatchObject({ host: 'private.lan', viaId: opens[0].id })
     // closing the session closes the target and the jump connection
     t.s.close()
-    expect(calls.filter((c) => c.method === 'sshClose').map((c) => c.args.id)).toEqual(['s1', opens[0].id])
+    expect(opens[1].id).not.toBe(t.s.id)
+    expect(calls.filter((c) => c.method === 'sshClose').map((c) => c.args.id)).toEqual([opens[1].id, opens[0].id])
   })
 
   it('attributes jump host failures and detects loops', async () => {
@@ -211,4 +252,25 @@ describe('mobile session: jump hosts and stats', () => {
     const stats = t.events.find((e) => e.type === 'stats') as Extract<SessionEvent, { type: 'stats' }>
     expect(stats.stats).toMatchObject({ hostname: 'web-1', os: 'Debian', disks: [{ mount: '/' }] })
   })
+})
+
+it('keeps the replacement shell alive when a cancelled open fails late', async () => {
+  let rejectOpen!: (err: Error) => void
+  script.sshOpen = () => new Promise((_resolve, reject) => { rejectOpen = reject })
+  const first = setup({}, [])
+  const pending = first.s.start(80, 24)
+  await vi.waitFor(() => expect(rejectOpen).toBeTypeOf('function'))
+  first.s.close()
+
+  script.sshOpen = () => KEY
+  script.sshAuthPassword = () => ok
+  const replacement = setup({}, [trust, () => ({ ok: true, values: ['pw'] })])
+  await replacement.s.start(80, 24)
+  expect(await replacement.done).toBe('connected')
+  const active = calls.find((c) => c.method === 'sshShell')!.args.id
+  const mark = calls.length
+  rejectOpen(new Error('cancelled'))
+  await pending
+  expect(calls.slice(mark).some((c) => c.method === 'sshClose' && c.args.id === active)).toBe(false)
+  replacement.s.close()
 })

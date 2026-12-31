@@ -3,6 +3,7 @@ import type { Host, HostInput, KnownHostEntry, Settings, Snippet, SnippetInput }
 import { safeHostId, sanitizeHost } from '../shared/hostModel'
 import { sanitizeSnippet } from '../shared/snippetModel'
 import { sanitizeSettings } from '../shared/settingsModel'
+import { MutationQueue } from '../shared/syncStore'
 import { Native } from './native'
 
 async function load<T>(name: string, fallback: T): Promise<T> {
@@ -26,11 +27,15 @@ function cleanTombstones(v: unknown): Record<string, number> {
   return out
 }
 
+// The native bridge can finish requests out of order. Capture each synchronous
+// mutation now, then persist those snapshots in order.
+const writes = new MutationQueue()
 function save(name: string, data: unknown): Promise<void> {
-  return Native.writeText({ name, data: JSON.stringify(data) })
+  const text = JSON.stringify(data)
+  return writes.run(() => Native.writeText({ name, data: text }))
 }
 
-type Listener<T> = (v: T) => void
+type Listener<T> = (v: T, fromSync: boolean) => void
 
 class Emitter<T> {
   private ls = new Set<Listener<T>>()
@@ -38,12 +43,13 @@ class Emitter<T> {
     this.ls.add(cb)
     return () => this.ls.delete(cb)
   }
-  emit(v: T): void {
-    for (const l of this.ls) l(v)
+  emit(v: T, fromSync = false): void {
+    for (const l of this.ls) l(v, fromSync)
   }
 }
 
 export class MobileHosts {
+  revision = 0
   private hosts: Host[] = []
   private deleted: Record<string, number> = Object.create(null)
   readonly changed = new Emitter<Host[]>()
@@ -89,19 +95,22 @@ export class MobileHosts {
     await this.persist()
   }
 
-  async replaceAll(hosts: Host[], deleted: Record<string, number>): Promise<void> {
+  async replaceAll(hosts: Host[], deleted: Record<string, number>, check?: () => void): Promise<void> {
+    check?.()
     this.hosts = hosts
     this.deleted = Object.assign(Object.create(null), deleted)
-    await this.persist()
+    await this.persist(true)
   }
 
-  private async persist(): Promise<void> {
+  private async persist(fromSync = false): Promise<void> {
+    this.revision++
     await save('hosts.json', { version: 1, hosts: this.hosts, deleted: this.deleted })
-    this.changed.emit(this.list())
+    this.changed.emit(this.list(), fromSync)
   }
 }
 
 export class MobileSnippets {
+  revision = 0
   private items: Snippet[] = []
   private deleted: Record<string, number> = Object.create(null)
   readonly changed = new Emitter<Snippet[]>()
@@ -139,14 +148,16 @@ export class MobileSnippets {
     this.deleted[id] = Date.now()
     await this.persist()
   }
-  async replaceAll(items: Snippet[], deleted: Record<string, number>): Promise<void> {
+  async replaceAll(items: Snippet[], deleted: Record<string, number>, check?: () => void): Promise<void> {
+    check?.()
     this.items = items
     this.deleted = Object.assign(Object.create(null), deleted)
-    await this.persist()
+    await this.persist(true)
   }
-  private async persist(): Promise<void> {
+  private async persist(fromSync = false): Promise<void> {
+    this.revision++
     await save('snippets.json', { version: 1, snippets: this.items, deleted: this.deleted })
-    this.changed.emit(this.list())
+    this.changed.emit(this.list(), fromSync)
   }
 }
 

@@ -5,6 +5,7 @@
  */
 import { scryptSync } from 'node:crypto'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { emptyHost } from '../src/shared/defaults'
 import {
   cleanSmbDir,
   formatSmbPath,
@@ -33,6 +34,15 @@ function checkLogin(method: string, o: T): void {
 
 vi.mock('../src/mobile/native', () => ({
   Native: {
+    addListener: async () => undefined,
+    isolatePhoneSecrets: async ({ keys }: { keys: string[] }) => {
+      for (const k of keys) {
+        const value = secure.get(k)
+        if (!value) continue
+        secure.set('phone:' + k, value)
+        secure.delete(k)
+      }
+    },
     scrypt: async (o: { password: string; salt: string; N: number; r: number; p: number; dkLen: number }) => ({
       key: scryptSync(o.password, Buffer.from(o.salt, 'base64'), o.dkLen, { N: o.N, r: o.r, p: o.p, maxmem: 512 * 1024 * 1024 }).toString('base64')
     }),
@@ -70,6 +80,8 @@ vi.mock('../src/mobile/native', () => ({
 }))
 
 const { smbChoose, smbList, smbSaved } = await import('../src/mobile/smb')
+const { createMobileApi } = await import('../src/mobile/api')
+const { Native } = await import('../src/mobile/native')
 const { MobileFileSync } = await import('../src/mobile/fileSync')
 const { MobileHosts, MobileSettings, MobileSnippets } = await import('../src/mobile/stores')
 const desktop = await import('../src/main/vaultFile')
@@ -145,6 +157,88 @@ describe('sync file on the NAS', () => {
     const sync = new MobileFileSync({ hosts, snippets, settings, onStatus: () => undefined })
     return { hosts, settings, sync }
   }
+
+  it('isolates legacy and new phone overrides while syncing ordinary saved credentials', async () => {
+    const host = sanitizeHost({
+      id: 'laptop', hostname: 'web.example',
+      auth: { ...emptyHost().auth, method: 'key', key: { source: 'file', path: '~/.ssh/web' }, passphrase: { source: 'local' } }
+    })
+    files.set('hosts.json', JSON.stringify({ hosts: [host] }))
+    secure.set('laptop:key', 'old phone key')
+    secure.set('laptop:passphrase', 'old phone pass')
+    const api = await createMobileApi()
+    expect(await api.secrets.has(host.id)).toMatchObject({ key: true, passphrase: true })
+    expect(secure.has('laptop:key')).toBe(false)
+    expect(secure.has('laptop:passphrase')).toBe(false)
+    const clone = await api.hosts.duplicate(host.id)
+    await api.secrets.set(host.id, 'key', 'new phone key', true)
+    await api.secrets.set(host.id, 'passphrase', 'new phone pass', true)
+    const shared = await api.hosts.save({
+      ...emptyHost(), hostname: 'shared.example', auth: { ...emptyHost().auth, password: { source: 'local' } }
+    })
+    await api.secrets.set(shared.id, 'password', 'shared password')
+    const kdf = newKdf(2 ** 14)
+    const key = await desktop.deriveKey('master pass', kdf)
+    const env = desktop.encryptVault({
+      v: 1, at: 1, hosts: [{ ...host, updatedAt: 1 }], deleted: {},
+      secrets: { laptop: { passphrase: 'desktop pass' } }, snippets: [], snippetsDeleted: {}
+    }, key, kdf)
+    share.set('vault.json', JSON.stringify(env))
+    const path = await smbChoose(NAS, 'vault.json')
+    const opts = { path, password: 'master pass', includeSecrets: true, rememberPassword: false, create: false }
+    expect(await api.fileSync.enable(opts)).toMatchObject({ ok: true })
+    const written = desktop.decryptVault(parseEnvelope(share.get('vault.json')!), key)
+    expect(written.secrets).toEqual({ laptop: { passphrase: 'desktop pass' }, [shared.id]: { password: 'shared password' } })
+    expect(secure.get('phone:laptop:key')).toBe('new phone key')
+    expect(secure.get('phone:laptop:passphrase')).toBe('new phone pass')
+    expect(secure.get(`phone:${clone.id}:key`)).toBe('old phone key')
+    await api.fileSync.disable()
+    await api.hosts.remove(clone.id)
+    expect(secure.has(`phone:${clone.id}:key`)).toBe(false)
+    expect(secure.has(`phone:${clone.id}:passphrase`)).toBe(false)
+  })
+
+  it('cannot reconnect or remember a password after disconnecting during NAS setup', async () => {
+    const { sync } = await phone()
+    const path = await smbChoose(NAS, 'vault.json')
+    const read = vi.spyOn(Native, 'smbRead').mockImplementationOnce(async () => {
+      await sync.disable()
+      return { data: null }
+    })
+    try {
+      await expect(sync.enable({ path, label: 'NAS', password: 'master pass', includeSecrets: true, rememberPassword: true, create: true }))
+        .rejects.toThrow(/Sync file changed/)
+      expect(sync.status().enabled).toBe(false)
+      expect(secure.has('__sync_file__:password')).toBe(false)
+      expect(share.size).toBe(0)
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it('discards changes from a disconnected NAS file when its pending read completes', async () => {
+    const { sync, hosts } = await phone()
+    const path = await smbChoose(NAS, 'vault.json')
+    const kdf = newKdf(2 ** 14)
+    const key = await desktop.deriveKey('master pass', kdf)
+    const payload = { v: 1 as const, at: 1, hosts: [], deleted: {}, secrets: {}, snippets: [], snippetsDeleted: {} }
+    share.set('vault.json', JSON.stringify(desktop.encryptVault(payload, key, kdf)))
+    const opts = { path, label: 'NAS', password: 'master pass', includeSecrets: true, rememberPassword: false, create: false }
+    expect(await sync.enable(opts)).toMatchObject({ ok: true })
+    const remote = sanitizeHost({ hostname: 'remote.example' })
+    const data = JSON.stringify(desktop.encryptVault({ ...payload, hosts: [remote] }, key, kdf))
+    const read = vi.spyOn(Native, 'smbRead').mockImplementationOnce(async () => {
+      await sync.disable()
+      return { data }
+    })
+    try {
+      expect(await sync.sync()).toMatchObject({ ok: false })
+      expect(sync.status()).toMatchObject({ enabled: false, lastError: '' })
+      expect(hosts.list()).toEqual([])
+    } finally {
+      read.mockRestore()
+    }
+  })
 
   it('opens a file the computer wrote, merges, and writes back what the computer can read', async () => {
     const kdf = newKdf(2 ** 14)

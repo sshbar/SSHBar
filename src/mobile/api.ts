@@ -7,6 +7,7 @@ import { sanitizeStreamTarget } from '../shared/desktop'
 import { MobileHosts, MobileKnownHosts, MobileSettings, MobileSnippets } from './stores'
 import { MobileSession, type PromptInput } from './session'
 import { MobileFileSync } from './fileSync'
+import { KINDS, migratePhoneSecrets, phoneKey, removeHostSecrets, removeSecret, secretKey, shareable } from './secrets'
 import { smbChoose, smbList, smbSaved } from './smb'
 import { isSmbPath, parseSmbPath, smbLabel } from '../shared/smbPath'
 import { checkForUpdate } from '../shared/updateCheck'
@@ -32,6 +33,7 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   const settings = new MobileSettings()
   const knownHosts = new MobileKnownHosts()
   await Promise.all([hosts.init(), snippets.init(), settings.init(), knownHosts.init()])
+  await migratePhoneSecrets(hosts.list())
 
   const sessionEvents = listeners<SessionEvent>()
   const promptRequests = listeners<PromptRequest>()
@@ -40,12 +42,18 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   const streamData = listeners<[string, Uint8Array]>()
   const streamEnd = listeners<[string, StreamEnd]>()
   const sessions = new Map<string, MobileSession>()
+  const targets = new Map<string, MobileSession>()
   const pending = new Map<string, { resolve: (r: PromptResponse) => void; sessionId?: string }>()
   const execDecoders = new Map<string, TextDecoder>()
 
-  const secretKey = (hostId: string, kind: SecretKind): string => `${hostId}:${kind}`
-  const secret = async (hostId: string, kind: SecretKind): Promise<string | undefined> =>
-    (await Native.secureGet({ key: secretKey(hostId, kind) })).value ?? undefined
+  const secret = async (hostId: string, kind: SecretKind): Promise<string | undefined> => {
+    if (!hostId.startsWith('pp:')) {
+      const override = (await Native.secureGet({ key: phoneKey(hostId, kind) })).value
+      if (override) return override
+      if (hosts.get(hostId)?.auth[kind].source !== 'local') return undefined
+    }
+    return (await Native.secureGet({ key: secretKey(hostId, kind) })).value ?? undefined
+  }
 
   const prompt = (req: PromptInput): Promise<PromptResponse> => {
     const id = crypto.randomUUID()
@@ -65,13 +73,13 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   }
 
   const emitFor = (s: MobileSession) => (ev: SessionEvent): void => {
-    const isCurrent = sessions.get(ev.sessionId) === s
-    if (!isCurrent && ev.type !== 'closed') return
-    sessionEvents.emit(ev)
-    if (ev.type === 'closed' && isCurrent) {
+    if (sessions.get(ev.sessionId) !== s) return
+    if (ev.type === 'closed') {
       sessions.delete(ev.sessionId)
+      targets.delete(s.nativeId)
       cancelPrompts(ev.sessionId)
     }
+    sessionEvents.emit(ev)
   }
 
   const sessionByNative = (nativeId: string): MobileSession | undefined => {
@@ -80,24 +88,26 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   }
 
   // ----- native events -----
-  void Native.addListener('data', (e) => sessions.get(e.id)?.onData(b64ToBytes(e.data)))
+  void Native.addListener('data', (e) => targets.get(e.id)?.onData(b64ToBytes(e.data)))
   void Native.addListener('closed', (e) => sessionByNative(e.id)?.onNativeClosed(e.id, e.reason))
   void Native.addListener('execData', (e) => {
+    const s = targets.get(e.id)
+    if (!s) return
     let dec = execDecoders.get(e.execId)
     if (!dec) {
       dec = new TextDecoder()
       execDecoders.set(e.execId, dec)
     }
-    sessions.get(e.id)?.onExecData(e.execId, dec.decode(b64ToBytes(e.data), { stream: true }))
+    s.onExecData(e.execId, dec.decode(b64ToBytes(e.data), { stream: true }))
   })
   void Native.addListener('execClosed', (e) => {
     const dec = execDecoders.get(e.execId)
     if (dec) {
       const tail = dec.decode()
-      if (tail) sessions.get(e.id)?.onExecData(e.execId, tail)
+      if (tail) targets.get(e.id)?.onExecData(e.execId, tail)
       execDecoders.delete(e.execId)
     }
-    sessions.get(e.id)?.onExecClosed(e.execId)
+    targets.get(e.id)?.onExecClosed(e.execId)
   })
   void Native.addListener('streamData', (e) => streamData.emit([e.streamId, b64ToBytes(e.data)]))
   void Native.addListener('streamEnd', (e) => streamEnd.emit([e.streamId, { exitCode: e.exitCode, error: e.error }]))
@@ -110,8 +120,8 @@ export async function createMobileApi(): Promise<SSHbarApi> {
   const fileSyncEvents = listeners<FileSyncStatus>()
   const fileSync = new MobileFileSync({ hosts, snippets, settings, onStatus: (s) => fileSyncEvents.emit(s) })
   const picked = new Map<string, string>() // content:// uri -> display name from the picker
-  hosts.changed.on(() => !fileSync.applying && fileSync.scheduleSync())
-  snippets.changed.on(() => !fileSync.applying && fileSync.scheduleSync())
+  hosts.changed.on((_, fromSync) => !fromSync && fileSync.scheduleSync())
+  snippets.changed.on((_, fromSync) => !fromSync && fileSync.scheduleSync())
   void fileSync.init()
 
   const api: SSHbarApi = {
@@ -122,16 +132,18 @@ export async function createMobileApi(): Promise<SSHbarApi> {
       save: (h) => hosts.save(h),
       remove: async (id) => {
         await hosts.remove(id)
-        for (const k of ['password', 'key', 'passphrase'] as SecretKind[]) await Native.secureRemove({ key: secretKey(id, k) })
+        await removeHostSecrets(id)
       },
       duplicate: async (id) => {
         const h = hosts.get(id)
         if (!h) throw new Error('Host not found')
         const { id: _i, createdAt: _c, updatedAt: _u, ...rest } = h
         const copy = await hosts.save({ ...rest, label: `${h.label} (copy)`, favorite: false })
-        for (const k of ['password', 'key', 'passphrase'] as SecretKind[]) {
-          const v = await secret(id, k)
-          if (v) await Native.secureSet({ key: secretKey(copy.id, k), value: v })
+        for (const k of KINDS) {
+          for (const slot of [phoneKey, secretKey]) {
+            const v = (await Native.secureGet({ key: slot(id, k) })).value
+            if (v) await Native.secureSet({ key: slot(copy.id, k), value: v })
+          }
         }
         return copy
       },
@@ -150,9 +162,18 @@ export async function createMobileApi(): Promise<SSHbarApi> {
 
     secrets: {
       backend: async () => ({ available: true, backend: 'Android Keystore' }),
-      set: async (hostId, kind, value) => {
+      set: async (hostId, kind, value, phoneOnly) => {
+        const h = hosts.get(hostId)
+        if (!h) throw new Error('Host not found')
+        if (phoneOnly || !shareable(h, kind)) {
+          const key = phoneKey(hostId, kind)
+          if (value) await Native.secureSet({ key, value })
+          else await Native.secureRemove({ key })
+          return
+        }
         if (value) await Native.secureSet({ key: secretKey(hostId, kind), value })
         else await Native.secureRemove({ key: secretKey(hostId, kind) })
+        await Native.secureRemove({ key: phoneKey(hostId, kind) })
         fileSync.scheduleSync()
       },
       has: async (hostId) => ({
@@ -161,7 +182,7 @@ export async function createMobileApi(): Promise<SSHbarApi> {
         passphrase: !!(await secret(hostId, 'passphrase'))
       }),
       remove: async (hostId, kind) => {
-        await Native.secureRemove({ key: secretKey(hostId, kind) })
+        await removeSecret(hostId, kind)
         fileSync.scheduleSync()
       }
     },
@@ -239,8 +260,7 @@ export async function createMobileApi(): Promise<SSHbarApi> {
           secret,
           // saved on this phone only; the shared host settings (synced with computers) stay as they are
           remember: async (h, kind, value) => {
-            await Native.secureSet({ key: secretKey(h.id, kind), value })
-            fileSync.scheduleSync()
+            await Native.secureSet({ key: phoneKey(h.id, kind), value })
           },
           saveUsername: async (h, username) => {
             const cur = hosts.get(h.id)
@@ -251,6 +271,7 @@ export async function createMobileApi(): Promise<SSHbarApi> {
           statsIntervalSec: () => settings.get().statsIntervalSec
         })
         sessions.set(id, s)
+        targets.set(s.nativeId, s)
         void s.start(Math.max(10, cols || 80), Math.max(5, rows || 24))
         return id
       },

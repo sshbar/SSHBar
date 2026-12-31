@@ -34,13 +34,13 @@ describe('editing remote files', () => {
     edits = undefined
   })
 
-  const setup = (files: Record<string, string>, overwrite = true) => {
+  const setup = (files: Record<string, string>, overwrite = true, tempRoot = join(mkdtempSync(join(tmpdir(), 'sshbar-edit-test-')), 'editing')) => {
     const server = fakeServer(files)
     const events: EditEvent[] = []
     const opened: string[] = []
     const confirm = vi.fn(async () => overwrite)
     edits = new RemoteEdits({
-      tempRoot: join(mkdtempSync(join(tmpdir(), 'sshbar-edit-test-')), 'editing'),
+      tempRoot,
       sftp: async () => server.sftp,
       openInEditor: async (p) => {
         opened.push(p)
@@ -48,7 +48,7 @@ describe('editing remote files', () => {
       confirmOverwrite: confirm,
       emit: (ev) => events.push(ev)
     })
-    return { server, events, opened, confirm, edits }
+    return { server, events, opened, confirm, edits, tempRoot }
   }
 
   const saveLocally = async (path: string, text: string): Promise<void> => {
@@ -81,6 +81,9 @@ describe('editing remote files', () => {
     expect(confirm).toHaveBeenCalledOnce()
     expect(server.text('/srv/a.txt')).toBe('someone else')
     expect(events.at(-1)).toMatchObject({ state: 'error', message: expect.stringMatching(/changed on the server/) })
+    await edits.closeSession('s1', true)
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(await fs.readFile(opened[0], 'utf8')).toBe('mine')
   })
 
   it('reopens the same copy instead of downloading twice, and cleans up when the tab closes', async () => {
@@ -91,6 +94,73 @@ describe('editing remote files', () => {
     await edits.closeSession('s1')
     expect(existsSync(opened[0])).toBe(false)
     expect(edits.get('s1', '/srv/a.txt')).toBeUndefined()
+  })
+
+  it('preserves a save followed immediately by closing the tab', async () => {
+    const { server, edits, opened } = setup({ '/work/a.txt': 'original' })
+    await edits.open('s1', '/work/a.txt')
+    await saveLocally(opened[0], 'edited')
+    await edits.closeSession('s1')
+    const local = await fs.readFile(opened[0], 'utf8').catch(() => undefined)
+    expect([server.text('/work/a.txt'), local]).toContain('edited')
+  })
+
+  it('ignores a late download after the tab and file path have been reused', async () => {
+    const { server, edits, opened, events } = setup({ '/a.txt': 'old' })
+    const read = server.sftp.readFile
+    let finishOld!: () => void
+    Object.assign(server.sftp, {
+      readFile: (_path: string, cb: (err: undefined, data: Buffer) => void) => {
+        finishOld = () => cb(undefined, Buffer.from('old'))
+      }
+    })
+    const old = edits.open('s1', '/a.txt')
+    await vi.waitFor(() => expect(finishOld).toBeTypeOf('function'))
+    await edits.closeSession('s1')
+    expect(edits.hasOpenEdits()).toBe(false)
+
+    server.sftp.readFile = read
+    server.store.set('/a.txt', { data: Buffer.from('new'), mtime: 2000 })
+    await edits.open('s1', '/a.txt')
+    finishOld()
+    await old
+    expect(opened).toHaveLength(1)
+    expect(events.map((e) => e.state)).toEqual(['opened'])
+    expect(edits.get('s1', '/a.txt')?.localPath).toBe(opened[0])
+    expect(await fs.readFile(opened[0], 'utf8')).toBe('new')
+  })
+
+  it('flushes a pending save before a deliberate disconnect, including same-length edits', async () => {
+    const { server, edits, opened } = setup({ '/a.txt': 'one' })
+    await edits.open('s1', '/a.txt')
+    expect(edits.hasOpenEdits()).toBe(true)
+    await saveLocally(opened[0], 'two')
+    await edits.closeSession('s1', true)
+    expect(server.text('/a.txt')).toBe('two')
+    expect(existsSync(opened[0])).toBe(false)
+    expect(edits.hasOpenEdits()).toBe(false)
+  })
+
+  it('offers failed saves for recovery on subsequent launches', async () => {
+    const { server, edits, opened, events, tempRoot } = setup({ '/a.txt': 'one' })
+    await edits.open('s1', '/a.txt')
+    await saveLocally(opened[0], 'kept')
+    server.store.clear() // cannot verify the remote version
+    await edits.disposeAll(true)
+    expect(events.at(-1)?.message).toContain(opened[0])
+    for (let i = 0; i < 2; i++) {
+      const next = setup({}, true, tempRoot)
+      expect(await next.edits.recoverOnStartup()).toEqual([opened[0]])
+      expect(await fs.readFile(opened[0], 'utf8')).toBe('kept')
+    }
+  })
+
+  it('resumes a dirty copy after reconnect', async () => {
+    const { server, edits, opened } = setup({ '/a.txt': 'one' })
+    await edits.open('s1', '/a.txt')
+    await saveLocally(opened[0], 'two')
+    edits.resumeSession('s1')
+    await vi.waitFor(() => expect(server.text('/a.txt')).toBe('two'), { timeout: 2000 })
   })
 
   it('refuses files too large to edit', async () => {

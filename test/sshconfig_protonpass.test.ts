@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { hostsFromSshConfig, parseSshConfig } from '../src/main/sshconfig'
+import { hostsFromSshConfig, parseSshConfig, planSshConfigImport } from '../src/main/sshconfig'
 import { extractPassword, extractSshKey } from '../src/main/protonpass'
 import { sanitizeHost } from '../src/shared/hostModel'
 
@@ -47,6 +47,55 @@ Match host foo
     expect(proxyJumpAlias('ops@bastion:2200')).toBe('bastion')
     expect(proxyJumpAlias('a,b')).toBeUndefined()
     expect(proxyJumpAlias('none')).toBeUndefined()
+  })
+
+  it('previews duplicate aliases and resolves jumps through both saved and new hosts', () => {
+    const saved = sanitizeHost({ id: 'known', hostname: 'gw.example', label: 'old name' })
+    const text = `Host app
+      ProxyJump alt
+    Host db
+      ProxyJump existing
+    Host gateway alt
+      HostName gateway.example
+    Host existing
+      HostName gw.example
+    Host other
+      HostName gw.example
+      Port 2200`
+    const plan = planSshConfigImport(parseSshConfig(text), [saved], { hasAgent: false })
+    expect(plan.additions.map((h) => h.label)).toEqual(['app', 'db', 'gateway', 'other'])
+    expect(plan.additions[0].jumpHostId).toBe(plan.additions[2].id)
+    expect(plan.additions[1].jumpHostId).toBe(saved.id)
+    expect(plan.skipped).toBe(2)
+    expect(plan.detail).toContain('Skipped duplicates (2) — alt, existing')
+    expect(plan.detail).not.toContain('Patterns')
+  })
+
+  it('lists patterns and unsupported names without exposing directive values or saving commands', () => {
+    const text = `Host *.corp !excluded
+      User ops
+      SetEnv TOKEN=secret-env
+    Host dev.corp
+      IdentityFile ~/.ssh/secret-path
+      ProxyCommand run secret-argument
+    Match exec "check secret-match"
+      User ignored`
+    const plan = planSshConfigImport(parseSshConfig(text), [], { hasAgent: false })
+    expect(plan.additions).toHaveLength(1)
+    expect(plan.additions[0].username).toBe('ops')
+    expect(plan.detail).toContain('*.corp, !excluded')
+    expect(plan.detail).toContain('SetEnv, ProxyCommand, Match')
+    expect(plan.detail).not.toContain('secret-')
+    expect(plan.additions[0].notes).not.toContain('secret-argument')
+  })
+
+  it('reports invalid aliases and limits long previews', () => {
+    const text = 'Host a b c d e f g\nHost broken\n  HostName invalid/name'
+    const plan = planSshConfigImport(parseSshConfig(text), [], { hasAgent: false })
+    expect(plan.additions).toHaveLength(7)
+    expect(plan.skipped).toBe(1)
+    expect(plan.detail).toContain('and 2 more')
+    expect(plan.detail).toContain('Skipped invalid hosts (1) — broken')
   })
 
   it('prefers the agent when one is running', () => {
@@ -142,5 +191,46 @@ describe('~/.ssh/config port forwards', () => {
       { type: 'remote', label: '', bindAddress: '127.0.0.1', bindPort: 9000, destHost: 'localhost', destPort: 3000, autoStart: true },
       { type: 'dynamic', label: '', bindAddress: '127.0.0.1', bindPort: 1080, destHost: '', destPort: 0, autoStart: true }
     ])
+  })
+})
+
+describe('SSH config import compatibility', () => {
+  it('ignores trailing comments on aliases and ports', () => {
+    const cfg = 'Host dev # development server\n  Port 2200 # nonstandard\n'
+    const hosts = hostsFromSshConfig(parseSshConfig(cfg), { hasAgent: false })
+    expect(hosts.map((h) => [h.label, h.port])).toEqual([['dev', 2200]])
+  })
+
+  it('honours IdentityAgent none when an agent is running', () => {
+    const cfg = 'Host dev\n  IdentityAgent none\n'
+    const [host] = hostsFromSshConfig(parseSshConfig(cfg), { hasAgent: true })
+    expect(host.auth.method).toBe('password')
+    const [keyHost] = hostsFromSshConfig(parseSshConfig(cfg), { hasAgent: true, defaultKey: '~/.ssh/id_ed25519' })
+    expect(keyHost.auth).toMatchObject({ method: 'key', key: { path: '~/.ssh/id_ed25519' } })
+  })
+
+  it('preserves # in values, quoted paths and escaped spaces while ignoring comments', () => {
+    const cfg = [
+      'Host web',
+      '  HostName web.example # front end',
+      '  User=deploy#blue  # account',
+      '  IdentityFile "C:\\Keys\\my #1 key" # keep the hash',
+      'Host db',
+      '  IdentityFile ~/.ssh/db\\ #2 # another comment',
+      "  IdentityAgent 'my #socket'",
+      'Host other',
+      "  IdentityFile '~/keys/my #3 key'"
+    ].join('\n')
+    const [web, db, other] = hostsFromSshConfig(parseSshConfig(cfg), { hasAgent: true })
+    expect(web).toMatchObject({ hostname: 'web.example', username: 'deploy#blue', auth: { key: { path: 'C:\\Keys\\my #1 key' } } })
+    expect(db.auth.key).toMatchObject({ path: '~/.ssh/db #2' })
+    expect(other.auth.key).toMatchObject({ path: '~/keys/my #3 key' })
+  })
+
+  it('does not choose a default key when both key files and the agent are disabled', () => {
+    const cfg = 'Host dev\n IdentityFile none\n IdentityAgent NONE\n ProxyJump none'
+    const [host] = hostsFromSshConfig(parseSshConfig(cfg), { hasAgent: true, defaultKey: 'key' })
+    expect(host.auth.method).toBe('password')
+    expect(host.notes).toBe('')
   })
 })

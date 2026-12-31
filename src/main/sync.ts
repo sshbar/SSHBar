@@ -5,6 +5,7 @@ import { sanitizeHost } from './store/hosts'
 import { sanitizeSnippet, type SnippetStore } from './store/snippets'
 import type { SettingsStore } from './store/settings'
 import type { ProtonPass } from './protonpass'
+import { snapshot, retryMerge } from '../shared/syncStore'
 import { countDiff, fingerprintOf, mergeHosts, mergeRecords, recordsFingerprint } from '../shared/merge'
 
 export { countDiff, mergeHosts, mergeRecords, recordsFingerprint }
@@ -80,11 +81,17 @@ export function sanitizeSnippets(list: unknown): Snippet[] {
   return out
 }
 
-
 export async function syncHosts(pp: ProtonPass, hosts: HostStore, settings: SettingsStore, snippets?: SnippetStore): Promise<SyncResult> {
   const s = settings.get().sync
   const at = Date.now()
   if (!s.shareId) return { ok: false, message: 'Choose a Proton Pass vault for sync first', pulled: 0, pushed: 0, at }
+  const isCurrent = (): boolean => {
+    const cur = settings.get().sync
+    return cur.enabled === s.enabled && cur.shareId === s.shareId && cur.itemId === s.itemId
+  }
+  const checkTarget = (): void => {
+    if (!isCurrent()) throw new Error('Proton Pass sync settings changed during sync')
+  }
   try {
     let itemId = s.itemId
     let raw: string | undefined
@@ -96,10 +103,13 @@ export async function syncHosts(pp: ProtonPass, hosts: HostStore, settings: Sett
       }
     }
     if (!itemId) {
+      checkTarget()
       itemId = (await pp.findNote(s.shareId, SYNC_NOTE_TITLE)) ?? ''
+      checkTarget()
       if (itemId) raw = await pp.readField(s.shareId, itemId, SYNC_FIELD)
     }
     if (!itemId) {
+      checkTarget()
       itemId = await pp.createNote(
         s.shareId,
         SYNC_NOTE_TITLE,
@@ -108,29 +118,40 @@ export async function syncHosts(pp: ProtonPass, hosts: HostStore, settings: Sett
     }
 
     const remote = decodePayload(raw)
-    const local = { hosts: hosts.list(), deleted: hosts.tombstones() }
-    const merged = mergeHosts(local, remote, at)
-    const pulled = countDiff(local, merged)
-    const pushed = countDiff(remote, merged)
-    const localSnips = { items: snippets?.list() ?? [], deleted: snippets?.tombstones() ?? {} }
-    const snips = mergeRecords(localSnips, { items: remote.snippets, deleted: remote.snippetsDeleted }, at)
-    const snipsChangedRemote = recordsFingerprint(snips.items, snips.deleted) !== recordsFingerprint(remote.snippets, remote.snippetsDeleted)
+    const result = await retryMerge(async () => {
+      checkTarget()
+      const hostSnapshot = snapshot(hosts, checkTarget)
+      const local = { hosts: hostSnapshot.items, deleted: hostSnapshot.deleted }
+      const merged = mergeHosts(local, remote, at)
+      const pulled = countDiff(local, merged)
+      const pushed = countDiff(remote, merged)
+      const localSnips = snippets && snapshot(snippets, checkTarget)
+      const remoteSnips = { items: remote.snippets, deleted: remote.snippetsDeleted }
+      const snips = localSnips ? mergeRecords(localSnips, remoteSnips, at) : remoteSnips
+      const snipsChangedRemote = recordsFingerprint(snips.items, snips.deleted) !== recordsFingerprint(remote.snippets, remote.snippetsDeleted)
 
-    if (fingerprintOf(merged) !== fingerprintOf(remote) || (snippets && snipsChangedRemote) || !raw) {
-      const payload: SyncPayload = { v: 1, at, ...merged, snippets: snippets ? snips.items : remote.snippets, snippetsDeleted: snippets ? snips.deleted : remote.snippetsDeleted }
-      await pp.writeField(s.shareId, itemId, SYNC_FIELD, encodePayload(payload))
-    }
-    if (fingerprintOf(merged) !== fingerprintOf(local)) {
-      await hosts.replaceAll(merged.hosts, merged.deleted)
-    }
-    if (snippets && recordsFingerprint(snips.items, snips.deleted) !== recordsFingerprint(localSnips.items, localSnips.deleted)) {
-      await snippets.replaceAll(snips.items, snips.deleted)
-    }
-    await settings.update({ sync: { ...s, itemId, lastSyncAt: at, lastError: '' } })
-    return { ok: true, message: `Synced ${merged.hosts.length} hosts, ${snips.items.length} snippets`, pulled, pushed, at }
+      if (fingerprintOf(merged) !== fingerprintOf(remote) || snipsChangedRemote || !raw) {
+        const payload: SyncPayload = { v: 1, at, ...merged, snippets: snips.items, snippetsDeleted: snips.deleted }
+        await pp.writeField(s.shareId, itemId, SYNC_FIELD, encodePayload(payload))
+      }
+
+      // A CLI invocation can take seconds. Re-merge any local edits it overlapped.
+      hostSnapshot.check()
+      localSnips?.check()
+      if (fingerprintOf(merged) !== fingerprintOf(local)) {
+        await hosts.replaceAll(merged.hosts, merged.deleted, hostSnapshot.check, 'protonpass')
+      }
+      if (snippets && localSnips && recordsFingerprint(snips.items, snips.deleted) !== recordsFingerprint(localSnips.items, localSnips.deleted)) {
+        await snippets.replaceAll(snips.items, snips.deleted, localSnips.check, 'protonpass')
+      }
+      return { ok: true, message: `Synced ${merged.hosts.length} hosts, ${snips.items.length} snippets`, pulled, pushed, at }
+    })
+    checkTarget()
+    await settings.update({ sync: { ...settings.get().sync, itemId, lastSyncAt: at, lastError: '' } })
+    return result
   } catch (e) {
     const message = (e as Error).message
-    await settings.update({ sync: { ...s, lastError: message } })
+    if (isCurrent()) await settings.update({ sync: { ...settings.get().sync, lastError: message } })
     return { ok: false, message, pulled: 0, pushed: 0, at }
   }
 }

@@ -9,6 +9,10 @@ const path = require('node:path')
 const out = process.env.SMOKE_OUT || fs.mkdtempSync(path.join(os.tmpdir(), 'sshbar-smoke-'))
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sshbar-data-'))
 const now = Date.now()
+// Keep the Settings check independent of the user's Proton Pass session and network.
+fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
+  checkForUpdates: false, protonPassCli: path.join(dataDir, 'missing-test-cli')
+}))
 const host = (id, label, group, extra) => ({
   id, label, group, hostname: '127.0.0.1', port: Number(process.env.SMOKE_PORT || 2222), username: 'tester',
   auth: { method: 'key', password: { source: 'prompt' }, key: { source: 'file', path: process.env.SMOKE_KEY }, passphrase: { source: 'prompt' }, agent: 'system', agentSocket: '' },
@@ -84,12 +88,14 @@ app.on('browser-window-created', (_e, win) => {
       await sleep(800)
       await shot('4-files')
 
-      await js(`document.querySelectorAll('.rail-btn')[1].click()`)
-      await sleep(2500)
+      await js(`document.querySelector('.rail-btn[title="Settings"]').click()`)
+      await waitFor(`document.querySelector('.settings h1')?.textContent === 'Settings' && document.querySelector('.settings-section')`)
+      // Wait for the new page to reach the compositor before capturing it.
+      await js(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
       await shot('5-settings')
 
       // Host without a username: the Username dialog must keep keyboard focus (not the terminal)
-      await js(`document.querySelectorAll('.rail-btn')[0].click()`)
+      await js(`document.querySelector('.rail-btn[title="Hosts"]').click()`)
       await sleep(200)
       await js(`[...document.querySelectorAll('.host-card')].find(c => c.textContent.includes('no-user')).querySelector('.btn.primary').click()`)
       await waitFor(`[...document.querySelectorAll('.modal .field span')].some(e => e.textContent === 'Username')`)
@@ -110,7 +116,7 @@ app.on('browser-window-created', (_e, win) => {
 
       if (process.env.SMOKE_JUMP) {
         // private host reachable only through docker-test (bastion): two host-key prompts, then a shell on sb-target
-        await js(`document.querySelectorAll('.rail-btn')[0].click()`)
+        await js(`document.querySelector('.rail-btn[title="Hosts"]').click()`)
         await sleep(200)
         await js(`[...document.querySelectorAll('.host-card')].find(c => c.textContent.includes('private-target')).querySelector('.btn.primary').click()`)
         // trust whatever host keys are still unknown (the bastion's was accepted earlier) until connected
@@ -192,7 +198,7 @@ app.on('browser-window-created', (_e, win) => {
       await js(`[...document.querySelectorAll('.rail-btn')].find(b => /Snippets/.test(b.textContent)).click()`)
       await sleep(400)
       await shot('13-snippets')
-      await js(`document.querySelectorAll('.rail-btn')[0].click()`)
+      await js(`document.querySelector('.rail-btn[title="Hosts"]').click()`)
       await js(`document.querySelector('.btn.primary').click()`) // New host
       await waitFor(`document.querySelector('.modal')`)
       await js(`[...document.querySelectorAll('.modal .segmented button')].find(b => /SSH key/.test(b.textContent)).click()`)

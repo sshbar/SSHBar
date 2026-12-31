@@ -63,7 +63,7 @@ export function HostsView() {
   const importSsh = async (): Promise<void> => {
     try {
       const r = await api.hosts.importSshConfig()
-      toast('success', `Imported ${r.added} host${r.added === 1 ? '' : 's'} from ~/.ssh/config${r.skipped ? ` (${r.skipped} already present)` : ''}`)
+      if (r.added) toast('success', `Imported ${r.added} host${r.added === 1 ? '' : 's'} from ~/.ssh/config${r.skipped ? ` (${r.skipped} skipped)` : ''}`)
     } catch (e) {
       toast('error', errorText(e))
     }

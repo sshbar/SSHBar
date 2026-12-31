@@ -28,8 +28,10 @@ class CancelledError extends Error {
 const MAX_TRIES = 3
 const MAX_HOPS = 8
 
-/** Native connection ids: `${sessionId}` for the target, `${sessionId}/<n>` for jump hosts. */
 export class MobileSession {
+  // A tab survives reconnect. Each attempt and jump needs its own native connection
+  // so a delayed close or event can only reach the attempt that created it.
+  readonly nativeId = crypto.randomUUID()
   status: SessionStatus = 'connecting'
   private closed = false
   /** got as far as a working shell, so a later drop is worth reconnecting */
@@ -46,8 +48,7 @@ export class MobileSession {
   constructor(
     readonly id: string,
     readonly host: Host,
-    private deps: MobileSessionDeps,
-    private nativeId = id
+    private deps: MobileSessionDeps
   ) {
     this.username = host.username
   }
@@ -113,8 +114,7 @@ export class MobileSession {
       if (!jumpHost) throw new Error(`The jump host configured for ${this.host.label} no longer exists`)
       if (chain.has(jumpHost.id)) throw new Error(`Jump host loop: ${jumpHost.label} is already part of this connection chain`)
       if (chain.size >= MAX_HOPS) throw new Error('Too many jump hosts in the chain')
-      const jumpNativeId = `${this.id}/${chain.size}`
-      const jump = new MobileSession(this.id, jumpHost, { ...this.deps, emit: (ev) => this.onJumpEvent(jumpHost, ev) }, jumpNativeId)
+      const jump = new MobileSession(this.id, jumpHost, { ...this.deps, emit: (ev) => this.onJumpEvent(jumpHost, ev) })
       this.jumps.push(jump)
       try {
         await jump.establish(chain)
@@ -124,7 +124,7 @@ export class MobileSession {
         throw new Error(`Jump host ${jumpHost.label}: ${nativeError(e).message}`)
       }
       if (this.closed) throw new CancelledError()
-      viaId = jumpNativeId
+      viaId = jump.nativeId
       this.setStatus('connecting', `Connecting to ${this.host.hostname}:${this.host.port} via ${jumpHost.label}…`)
     } else {
       this.setStatus('connecting', `Connecting to ${this.host.hostname}:${this.host.port}…`)
@@ -262,7 +262,8 @@ export class MobileSession {
       title: `Password for ${this.username}@${this.host.hostname}`,
       message: note,
       fields: [{ label: 'Password', secret: true }],
-      allowRemember: this.host.auth.method === 'password'
+      allowRemember: this.host.auth.method === 'password',
+      rememberLabel: 'Save on this phone only'
     })
     if (!res.ok) throw new CancelledError()
     const pw = res.values?.[0] ?? ''
@@ -303,7 +304,8 @@ export class MobileSession {
         title: 'Key passphrase',
         message,
         fields: [{ label: 'Passphrase', secret: true }],
-        allowRemember: true
+        allowRemember: true,
+        rememberLabel: 'Save on this phone only'
       })
       if (!res.ok) throw new CancelledError()
       const pass = res.values?.[0] ?? ''
@@ -341,7 +343,7 @@ export class MobileSession {
   private statsSamples = 0
 
   private startStats(): void {
-    this.statsExec = `stats-${Date.now()}`
+    this.statsExec = `stats-${this.nativeId}`
     Native.sshExec({ id: this.nativeId, execId: this.statsExec, command: statsCommand(this.deps.statsIntervalSec()) }).catch(() =>
       this.deps.emit({ type: 'stats', sessionId: this.id, stats: { at: Date.now(), disks: [], supported: false } })
     )

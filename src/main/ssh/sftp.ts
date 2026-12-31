@@ -3,9 +3,9 @@ import { basename, join, relative, resolve, sep } from 'node:path'
 import { posix } from 'node:path'
 import type { SFTPWrapper, Stats } from 'ssh2'
 import type { DirListing, FileEntry, FileKind } from '../../shared/types'
+import { downloadName, localPathKey } from '../../shared/transferNames'
 
 const MAX_WALK_DEPTH = 64
-const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
 
 const S_IFMT = 0o170000
 const S_IFDIR = 0o040000
@@ -151,10 +151,12 @@ export async function planDownload(
   sftp: SFTPWrapper,
   remotePath: string,
   localDir: string,
-  isCancelled: () => boolean = () => false
+  isCancelled: () => boolean = () => false,
+  name = safeLocalName(posix.basename(remotePath))
 ): Promise<TransferPlan> {
   const plan: TransferPlan = { dirs: [], files: [], bytes: 0 }
   const rootDir = resolve(localDir)
+  const destinations = new Set<string>()
   const walk = async (src: string, dst: string, depth: number, followRootLink: boolean): Promise<void> => {
     if (isCancelled()) throw new Error('cancelled')
     if (depth > MAX_WALK_DEPTH) throw new Error(`Directory nesting too deep: ${src}`)
@@ -167,6 +169,18 @@ export async function planDownload(
       throw sftpError(e, src)
     })
     const kind = kindOf(st.mode)
+    if (kind !== 'dir' && kind !== 'file') return
+    const key = localPathKey(dst, process.platform)
+    if (destinations.has(key)) throw new Error(`Multiple remote items map to ${dst}. Rename one before downloading.`)
+    destinations.add(key)
+    // The confirmation dialog names the top-level target only. A converted child name
+    // must not accidentally replace another file during a confirmed folder merge.
+    if (depth > 0 && basename(dst) !== posix.basename(src)) {
+      const existing = await fs.lstat(dst).catch((e) => {
+        if (e.code !== 'ENOENT') throw e
+      })
+      if (existing) throw new Error(`Downloading ${src} would overwrite ${dst} after renaming. Rename one first.`)
+    }
     if (kind === 'dir') {
       plan.dirs.push(dst)
       const list = await p<{ filename: string }[]>((cb) => sftp.readdir(src, cb))
@@ -180,7 +194,7 @@ export async function planDownload(
       plan.bytes += st.size
     }
   }
-  await walk(remotePath, join(rootDir, safeLocalName(posix.basename(remotePath))), 0, true)
+  await walk(remotePath, join(rootDir, name), 0, true)
   return plan
 }
 
@@ -188,7 +202,8 @@ export async function planDownload(
 export async function planUpload(
   localPath: string,
   remoteDir: string,
-  isCancelled: () => boolean = () => false
+  isCancelled: () => boolean = () => false,
+  name = basename(localPath)
 ): Promise<TransferPlan> {
   const plan: TransferPlan = { dirs: [], files: [], bytes: 0 }
   const walk = async (src: string, dst: string, depth: number, followRootLink: boolean): Promise<void> => {
@@ -207,19 +222,13 @@ export async function planUpload(
       plan.bytes += st.size
     }
   }
-  await walk(localPath, posix.join(remoteDir, basename(localPath)), 0, true)
+  await walk(localPath, posix.join(remoteDir, name), 0, true)
   return plan
 }
 
 /** Sanitize a remote filename for the local filesystem (no path separators, control chars, or Windows reserved names). */
 export function safeLocalName(name: string, platform: string = process.platform): string {
-  let n = name.replace(/[\u0000-\u001f/\\]/g, '_')
-  if (platform === 'win32') {
-    n = n.replace(/[<>:"|?*]/g, '_').replace(/[. ]+$/, '_')
-    if (WIN_RESERVED.test(n)) n = `_${n}`
-  }
-  if (n === '' || n === '.' || n === '..') n = '_'
-  return n
+  return downloadName(name, platform)
 }
 
 export function fastGet(sftp: SFTPWrapper, src: string, dst: string, onStep: (done: number) => void): Promise<void> {
@@ -230,21 +239,48 @@ export function fastGet(sftp: SFTPWrapper, src: string, dst: string, onStep: (do
   })
 }
 
-export function fastPut(sftp: SFTPWrapper, src: string, dst: string, mode: number | undefined, onStep: (done: number) => void): Promise<void> {
-  return new Promise((resolve, reject) => {
-    sftp.fastPut(src, dst, { concurrency: 64, chunkSize: 32768, mode, step: (done) => onStep(done) }, (err) =>
-      err ? reject(sftpError(err, dst)) : resolve()
-    )
-  })
+export async function fastPut(sftp: SFTPWrapper, src: string, dst: string, mode: number | undefined, onStep: (done: number) => void): Promise<void> {
+  try {
+    await p<void>((cb) => sftp.fastPut(src, dst, { concurrency: 64, chunkSize: 32768, step: onStep }, (err) => cb(err, undefined)))
+    // Keep the staging file private during upload. fastPut skips its mode option for empty files.
+    if (mode !== undefined) await p<void>((cb) => sftp.chmod(dst, mode, (err) => cb(err, undefined)))
+  } catch (e) {
+    throw sftpError(e, dst)
+  }
 }
 
-export async function ensureRemoteDir(sftp: SFTPWrapper, dir: string): Promise<void> {
+/** Reserve a fresh remote file before fastPut opens it for writing. */
+export function createRemoteTemp(sftp: SFTPWrapper, path: string): Promise<Buffer> {
+  return p<Buffer>((cb) => sftp.open(path, 'wx', 0o600, cb))
+}
+
+/** POSIX rename can replace an existing file. Plain SFTP rename is safe for new files. */
+export async function commitUpload(sftp: SFTPWrapper, tmp: string, dst: string, replace: boolean): Promise<void> {
+  if (replace && sftp.ext_openssh_rename) {
+    try {
+      await p<void>((cb) => sftp.ext_openssh_rename(tmp, dst, (err) => cb(err, undefined)))
+      return
+    } catch (e) {
+      if ((e as { code?: number }).code !== 8 && !(e as Error).message.includes('does not support')) throw sftpError(e, dst)
+    }
+  }
+  // Never unlink the destination to make room on servers without atomic replace.
   try {
-    const st = await remoteStat(sftp, dir)
+    await remoteRename(sftp, tmp, dst)
+  } catch (e) {
+    const reason = replace ? 'The server may not support atomic replacement' : 'Check whether the file already exists'
+    throw new Error(`Could not rename the upload to ${dst}. ${reason}. ${(e as Error).message}`)
+  }
+}
+
+export async function ensureRemoteDir(sftp: SFTPWrapper, dir: string, replace = true): Promise<void> {
+  if (!replace) return remoteMkdir(sftp, dir)
+  try {
+    const st = await p<Stats>((cb) => sftp.lstat(dir, cb))
     if (kindOf(st.mode) === 'dir') return
     throw new Error(`Not a directory: ${dir}`)
   } catch (e) {
-    if ((e as Error).message.startsWith('Not a directory')) throw e
+    if ((e as { code?: number }).code !== 2) throw e
     await remoteMkdir(sftp, dir)
   }
 }

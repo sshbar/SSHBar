@@ -24,8 +24,9 @@ import { SshSession, expandHome, type PromptInput } from './ssh/session'
 import { remoteList, remoteMkdir, remoteRealpath, remoteRemove, remoteRename } from './ssh/sftp'
 import { TransferManager } from './transfers'
 import { isRunnable, localList, localMkdir, localRename, localRoots } from './localfs'
-import { hostsFromSshConfig, parseSshConfig } from './sshconfig'
+import { parseSshConfig, planSshConfigImport } from './sshconfig'
 import { syncHosts } from './sync'
+import { SyncScheduler } from './syncScheduler'
 import { FileSync } from './fileSync'
 import { passRef, type PassSecret } from '../shared/vaultSync'
 import { SnippetStore } from './store/snippets'
@@ -166,9 +167,16 @@ const transfers = new TransferManager(
 )
 
 // Remote files open in a local editor. Copies live in the app's own data folder (private to this user).
+const editDir = join(dataDir, 'editing')
+const editTargets = new Map<string, string>()
+const closingTabs = new Map<string, Promise<void>>()
 const remoteEdits = new RemoteEdits({
-  tempRoot: join(dataDir, 'editing'),
-  sftp: (id) => session(id).sftp(),
+  tempRoot: editDir,
+  sftp: (id) => {
+    const s = session(id)
+    if (s.status !== 'connected' || s.editTarget !== editTargets.get(id)) throw new Error('The original server is disconnected')
+    return s.sftp()
+  },
   openInEditor: (path) =>
     editorLauncher({
       command: settings.get().editorCommand,
@@ -193,28 +201,59 @@ const remoteEdits = new RemoteEdits({
   emit: (ev) => send('edit:event', ev)
 })
 
+/** A stalled SFTP request must not trap the user in a tab or prevent quitting.
+ * Unconfirmed copies stay in the editing folder for recovery on the next launch. */
+async function finishEdits(work: Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, 10_000) })])
+  } catch (e) {
+    console.warn('Could not finish remote edits', e)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function offerEditRecovery(): Promise<void> {
+  const files = await remoteEdits.recoverOnStartup()
+  if (!files.length || !win || win.isDestroyed()) return
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning',
+    title: 'Recover remote edits',
+    message: files.length === 1 ? 'One local copy may contain unsent edits.' : `${files.length} local copies may contain unsent edits.`,
+    detail: `Review the copies in ${editDir} before deleting them. You can upload any changes you want to keep from the Files tab.`,
+    buttons: ['Show in folder', 'Later'],
+    cancelId: 1
+  })
+  if (response === 0) shell.showItemInFolder(files.length === 1 ? files[0] : editDir)
+}
+
 function emitSession(s: SshSession, ev: SessionEvent): void {
-  const isCurrent = sessions.get(ev.sessionId) === s
-  if (!isCurrent && ev.type !== 'closed') return
-  send('ssh:event', ev)
-  if (ev.type === 'closed') {
-    if (isCurrent) {
-      sessions.delete(ev.sessionId)
-      transfers.cancelSession(ev.sessionId)
-      cancelPrompts(ev.sessionId)
-      for (const [sid, st] of streams) {
-        if (st.sessionId !== ev.sessionId) continue
-        streams.delete(sid)
-        try {
-          st.ch.close()
-        } catch {
-          /* ignore */
-        }
-      }
-      // keep open edits across a dropped connection (it reconnects in place); otherwise stop watching
-      if (!ev.lost && ev.reason !== 'Reconnecting') void remoteEdits.closeSession(ev.sessionId)
+  const id = ev.sessionId
+  if (sessions.get(id) !== s) return
+  send('ssh:event', ev.type === 'closed' && closingTabs.has(id) ? { ...ev, lost: false } : ev)
+  if (ev.type === 'status' && ev.status === 'connected' && editTargets.has(id)) {
+    if (editTargets.get(id) === s.editTarget) remoteEdits.resumeSession(id)
+    else {
+      editTargets.delete(id)
+      void finishEdits(remoteEdits.closeSession(id))
     }
   }
+  if (ev.type !== 'closed') return
+  sessions.delete(id)
+  transfers.cancelSession(id)
+  cancelPrompts(id)
+  for (const [sid, st] of streams) {
+    if (st.sessionId !== id) continue
+    streams.delete(sid)
+    try {
+      st.ch.close()
+    } catch {
+      /* ignore */
+    }
+  }
+  // A failed retry has lost=false too. Keep watching until logout, tab close or a change of target.
+  if (ev.reason === 'Shell exited' && editTargets.delete(id)) void finishEdits(remoteEdits.closeSession(id))
 }
 
 async function agentSocketFor(host: Host): Promise<string | undefined> {
@@ -255,20 +294,14 @@ function session(id: string): SshSession {
 // Proton Pass host sync (debounced after local edits)
 // ---------------------------------------------------------------------------
 
-let syncing = false
-let syncTimer: NodeJS.Timeout | undefined
-
-async function runSync() {
-  if (syncing) return { ok: false, message: 'Sync already in progress', pulled: 0, pushed: 0, at: Date.now() }
-  syncing = true
-  try {
+const passSync = new SyncScheduler(
+  () => settings.get().sync,
+  async () => {
     const res = await syncHosts(protonPass, hosts, settings, snippets)
     send('settings:changed', settings.get())
     return res
-  } finally {
-    syncing = false
   }
-}
+)
 
 /** Fetch the Proton Pass secrets the hosts refer to (each item once), for the sync file's phone copies. */
 async function collectPassSecrets(list: Host[]): Promise<Record<string, PassSecret>> {
@@ -311,26 +344,20 @@ const fileSync = new FileSync({
   passSecrets: () => ({ collect: collectPassSecrets }),
   onStatus: (s) => send('fileSync:status', s)
 })
-secrets.onChange(() => {
-  if (!fileSync.applying) fileSync.scheduleSync()
+secrets.onChange((fromSync) => {
+  if (!fromSync) fileSync.scheduleSync()
 })
 
-function scheduleProtonPassSync(): void {
-  if (syncing || !settings.get().sync.enabled) return
-  if (syncTimer) clearTimeout(syncTimer)
-  syncTimer = setTimeout(() => void runSync(), 3000)
-}
-
-hosts.onChange((list) => {
+hosts.onChange((list, source) => {
   send('hosts:changed', list)
-  if (!fileSync.applying) fileSync.scheduleSync()
-  scheduleProtonPassSync()
+  if (source !== 'file') fileSync.scheduleSync()
+  if (source !== 'protonpass') passSync.schedule()
 })
 
-snippets.onChange((list) => {
+snippets.onChange((list, source) => {
   send('snippets:changed', list)
-  if (!fileSync.applying) fileSync.scheduleSync()
-  scheduleProtonPassSync()
+  if (source !== 'file') fileSync.scheduleSync()
+  if (source !== 'protonpass') passSync.schedule()
 })
 
 // ---------------------------------------------------------------------------
@@ -421,36 +448,28 @@ function registerIpc(): void {
       throw new Error(`No SSH config found at ${file}`)
     }
     const defaultKey = ['id_ed25519', 'id_ecdsa', 'id_rsa'].map((k) => join(homedir(), '.ssh', k)).find((p) => existsSync(p))
-    const found = hostsFromSshConfig(parseSshConfig(text), {
+    if (!win) return { added: 0, skipped: 0 }
+    const revision = hosts.revision
+    const existing = hosts.list()
+    const { additions, skipped, detail } = planSshConfigImport(parseSshConfig(text), existing, {
       hasAgent: !!process.env.SSH_AUTH_SOCK,
       defaultKey: defaultKey ? toTilde(defaultKey) : undefined
     })
-    const existing = hosts.list()
-    let added = 0
-    let skipped = 0
-    const idByAlias = new Map(existing.map((e) => [e.label, e.id]))
-    const pendingJumps: { id: string; alias: string }[] = []
-    for (const { jumpAlias, ...h } of found) {
-      const dup = existing.find((e) => e.hostname === h.hostname && e.port === h.port && e.username === h.username)
-      if (dup) {
-        idByAlias.set(h.label, dup.id)
-        skipped++
-        continue
-      }
-      const saved = await hosts.save(h)
-      existing.push(saved)
-      idByAlias.set(saved.label, saved.id)
-      if (jumpAlias) pendingJumps.push({ id: saved.id, alias: jumpAlias })
-      added++
-    }
-    // second pass: ProxyJump aliases become references to the saved jump host
-    for (const { id, alias } of pendingJumps) {
-      const jumpId = idByAlias.get(alias)
-      const h = hosts.get(id)
-      if (!h) continue
-      if (jumpId && jumpId !== id) await hosts.save({ ...h, jumpHostId: jumpId })
-      else await hosts.save({ ...h, notes: [h.notes, `ProxyJump ${alias} (no host with that name was found)`].filter(Boolean).join('\n') })
-    }
+    const added = additions.length
+    const { response } = await dialog.showMessageBox(win, {
+      type: added ? 'question' : 'info',
+      title: 'Import SSH config',
+      message: added ? `Import ${added} new host${added === 1 ? '' : 's'} from ~/.ssh/config?` : 'No new hosts in ~/.ssh/config',
+      detail,
+      buttons: added ? ['Import', 'Cancel'] : ['Close'],
+      cancelId: added ? 1 : 0,
+      defaultId: 0,
+      noLink: true
+    })
+    if (!added || response !== 0) return { added: 0, skipped: 0 }
+    await hosts.replaceAll([...existing, ...additions], hosts.tombstones(), () => {
+      if (hosts.revision !== revision) throw new Error('Your host list changed during preview. Open the SSH config import again.')
+    }, 'local')
     return { added, skipped }
   })
   handle('hosts:exportJson', async () => {
@@ -514,7 +533,7 @@ function registerIpc(): void {
   handle('settings:update', async (patch: Partial<Settings>) => {
     const before = settings.get().sync
     const next = await settings.update(patch)
-    if (next.sync.enabled && (!before.enabled || before.shareId !== next.sync.shareId)) void runSync()
+    if (before.enabled !== next.sync.enabled || before.shareId !== next.sync.shareId) passSync.schedule(0)
     return next
   })
 
@@ -530,7 +549,7 @@ function registerIpc(): void {
   handle('pp:agentStatus', () => protonPass.agentStatus(agentSock()))
   handle('pp:agentStart', (shareId?: string) => protonPass.agentStart(agentSock(), shareId || undefined))
   handle('pp:agentStop', () => protonPass.agentStop(agentSock()))
-  handle('pp:sync', () => runSync())
+  handle('pp:sync', () => passSync.run())
 
   // ----- encrypted sync file -----
   handle('fileSync:status', () => fileSync.status())
@@ -568,11 +587,13 @@ function registerIpc(): void {
   handle('fileSync:setSharePassSecrets', (v: boolean) => fileSync.setSharePassSecrets(Boolean(v)))
 
   // ----- SSH -----
-  handle('ssh:open', (hostId: string, cols: number, rows: number, reuseSessionId?: string) => {
-    const host = hosts.get(str(hostId))
-    if (!host) throw new Error('Host not found')
+  handle('ssh:open', async (hostId: string, cols: number, rows: number, reuseSessionId?: string) => {
     // Reconnecting keeps the session id, so the renderer's tab, terminal and file panes carry on.
     const reuse = typeof reuseSessionId === 'string' && /^[0-9a-f-]{36}$/i.test(reuseSessionId) ? reuseSessionId : undefined
+    if (reuse && closingTabs.has(reuse)) await closingTabs.get(reuse)
+    if (quitting) throw new Error('SSHbar is closing')
+    const host = hosts.get(str(hostId))
+    if (!host) throw new Error('Host not found')
     if (reuse) sessions.get(reuse)?.close('Reconnecting')
     const id = reuse ?? randomUUID()
     const s = new SshSession(id, host, {
@@ -601,7 +622,16 @@ function registerIpc(): void {
     if (isTrustedSender(e)) sessions.get(id)?.resize(Number(cols), Number(rows))
   })
   handle('ssh:close', (id: string) => {
-    sessions.get(str(id))?.close('Disconnected')
+    const current = sessions.get(str(id))
+    if (closingTabs.has(id)) return closingTabs.get(id)
+    if (!editTargets.has(id)) return current?.close('Disconnected')
+    const closing = finishEdits(remoteEdits.closeSession(id, current?.status === 'connected')).then(() => {
+      closingTabs.delete(id)
+      editTargets.delete(id)
+      current?.close('Disconnected')
+    })
+    closingTabs.set(id, closing)
+    return closing
   })
 
   // ----- port forwarding -----
@@ -675,17 +705,30 @@ function registerIpc(): void {
     const sftp = await session(str(id)).sftp()
     for (const p of strArray(paths)) await remoteRemove(sftp, p)
   })
-  handle('sftp:download', (id: string, remotePaths: string[], localDir: string) => {
+  const transferOptions = (value: unknown) => {
+    if (value === undefined) return undefined
+    if (value && typeof value === 'object') {
+      if ('saveAs' in value) return { saveAs: strArray(value.saveAs) }
+      if ('replaceNames' in value) return { replaceNames: strArray(value.replaceNames) }
+    }
+    throw new Error('Invalid transfer options')
+  }
+  handle('sftp:download', (id: string, remotePaths: string[], localDir: string, options?: unknown) => {
     session(str(id))
-    return transfers.enqueue(id, 'download', strArray(remotePaths), str(localDir))
+    return transfers.enqueue(id, 'download', strArray(remotePaths), str(localDir), transferOptions(options))
   })
-  handle('sftp:upload', (id: string, localPaths: string[], remoteDir: string) => {
+  handle('sftp:upload', (id: string, localPaths: string[], remoteDir: string, options?: unknown) => {
     session(str(id))
-    return transfers.enqueue(id, 'upload', strArray(localPaths), str(remoteDir))
+    return transfers.enqueue(id, 'upload', strArray(localPaths), str(remoteDir), transferOptions(options))
   })
   handle('sftp:cancelTransfer', (tid: string) => transfers.cancel(str(tid)))
   handle('sftp:clearTransfers', (id: string) => transfers.clear(str(id)))
-  handle('sftp:edit', (id: string, path: string) => remoteEdits.open(str(id), str(path)))
+  handle('sftp:edit', (id: string, path: string) => {
+    const s = session(str(id))
+    if (s.status !== 'connected' || closingTabs.has(id) || quitting) throw new Error('This session is no longer connected')
+    editTargets.set(id, s.editTarget)
+    return remoteEdits.open(id, str(path))
+  })
 
   // ----- local files -----
   handle('local:roots', () => localRoots(app.getPath('downloads')))
@@ -827,6 +870,7 @@ function createWindow(): void {
 }
 
 let quitting = false
+let finishingEdits = false
 /** the user already agreed to end the open connections (or there were none to ask about) */
 let quitConfirmed = false
 let askingToQuit = false
@@ -925,9 +969,9 @@ app.whenReady().then(() => {
     quitConfirmed = true
   })
   createWindow()
-  if (settings.get().sync.enabled) setTimeout(() => void runSync(), 1500)
+  passSync.schedule(1500)
   void fileSync.init()
-  void remoteEdits.disposeAll() // copies left over from the last run
+  void offerEditRecovery().catch((e) => console.warn('Could not check for unsent edits', e))
   app.on('activate', () => {
     if (win) win.show()
     else createWindow()
@@ -935,15 +979,29 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', (e) => {
+  if (finishingEdits) {
+    e.preventDefault()
+    return
+  }
   // Cmd+Q on macOS, File → Exit on Windows/Linux
   if (needsQuitConfirmation()) {
     e.preventDefault()
     void confirmQuit().then((ok) => ok && app.quit())
     return
   }
+  if (!quitting && (remoteEdits.hasOpenEdits() || closingTabs.size)) {
+    e.preventDefault()
+    quitting = true
+    finishingEdits = true
+    void finishEdits(Promise.all([...closingTabs.values(), remoteEdits.disposeAll(true)])).then(() => {
+      finishingEdits = false
+      app.quit()
+    })
+    return
+  }
   quitting = true
+  passSync.cancel()
   fileSync.dispose()
-  void remoteEdits.disposeAll()
   for (const s of sessions.values()) s.close('Application closed')
 })
 

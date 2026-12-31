@@ -30,6 +30,7 @@ function pipeBoth(a: Socket, b: ClientChannel): void {
 export class ForwardManager {
   private runtimes = new Map<string, Runtime>()
   private tcpHandlerInstalled = false
+  private disposed = false
 
   constructor(
     private client: Client,
@@ -60,8 +61,7 @@ export class ForwardManager {
       else await this.startListener(rt)
       if (this.runtimes.get(fwd.id) !== rt) {
         // stopped while starting: tear down the newly opened listener/bind immediately
-        rt.server?.close()
-        if (rt.remoteBind) this.client.unforwardIn(rt.remoteBind.address, rt.remoteBind.port, () => undefined)
+        this.release(rt)
         return { ...rt.state, status: 'error', error: 'Stopped' }
       }
       rt.state.status = 'active'
@@ -79,14 +79,29 @@ export class ForwardManager {
     const rt = this.runtimes.get(id)
     if (!rt) return
     this.runtimes.delete(id)
-    rt.server?.close()
-    for (const s of rt.sockets) s.destroy()
-    if (rt.remoteBind) this.client.unforwardIn(rt.remoteBind.address, rt.remoteBind.port, () => undefined)
+    this.release(rt)
     this.changed()
   }
 
-  stopAll(): void {
-    for (const id of [...this.runtimes.keys()]) this.stop(id)
+  private release(rt: Runtime): void {
+    rt.server?.close()
+    for (const s of rt.sockets) s.destroy()
+    if (!this.disposed && rt.remoteBind) {
+      try {
+        this.client.unforwardIn(rt.remoteBind.address, rt.remoteBind.port, () => undefined)
+      } catch {
+        // A manual stop can race the transport closing. The server reclaims its binds on disconnect.
+      }
+    }
+  }
+
+  /** The session is ending. Release local resources without sending SSH requests on a dead socket. */
+  dispose(): void {
+    this.disposed = true
+    if (!this.runtimes.size) return
+    for (const rt of this.runtimes.values()) this.release(rt)
+    this.runtimes.clear()
+    this.changed()
   }
 
   private track(rt: Runtime, sock: Socket): void {

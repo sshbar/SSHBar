@@ -57,5 +57,5 @@ export function writeText(file: string, text: string): Promise<void> {
     if (queues.get(file) === tracked) queues.delete(file)
   })
   queues.set(file, tracked)
-  return next
+  return tracked
 }

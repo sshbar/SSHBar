@@ -18,12 +18,12 @@ interface SecretsFile {
 /**
  * Per-device secret storage. Values are encrypted with the OS keychain
  * (Keychain on macOS, DPAPI on Windows, libsecret/kwallet on Linux) and are
- * never synced or sent to the renderer.
+ * never sent to the renderer. Encrypted file sync can include them by request.
  */
 export class SecretStore {
   private file: string
   private data: SecretsFile
-  private listeners = new Set<() => void>()
+  private listeners = new Set<(fromSync: boolean) => void>()
 
   constructor(
     dir: string,
@@ -42,14 +42,14 @@ export class SecretStore {
     if (!hostId || hostId.includes(':')) throw new Error('Invalid secret owner id')
   }
 
-  onChange(cb: () => void): () => void {
+  onChange(cb: (fromSync: boolean) => void): () => void {
     this.listeners.add(cb)
     return () => this.listeners.delete(cb)
   }
 
-  private async persist(): Promise<void> {
+  private async persist(fromSync = false): Promise<void> {
     await writeJson(this.file, this.data)
-    for (const l of this.listeners) l()
+    for (const l of this.listeners) l(fromSync)
   }
 
   /** All saved secrets for one host (decrypted). */
@@ -85,12 +85,12 @@ export class SecretStore {
     }
   }
 
-  async set(hostId: string, kind: SecretKind, value: string): Promise<void> {
+  async set(hostId: string, kind: SecretKind, value: string, fromSync = false): Promise<void> {
     this.assertOwnerId(hostId)
     await this.assertAvailable()
-    if (!value) return this.remove(hostId, kind)
+    if (!value) return this.remove(hostId, kind, fromSync)
     this.data.entries[`${hostId}:${kind}`] = (await this.cipher.encrypt(value)).toString('base64')
-    await this.persist()
+    await this.persist(fromSync)
   }
 
   async get(hostId: string, kind: SecretKind): Promise<string | undefined> {
@@ -111,18 +111,18 @@ export class SecretStore {
     }
   }
 
-  async remove(hostId: string, kind: SecretKind): Promise<void> {
+  async remove(hostId: string, kind: SecretKind, fromSync = false): Promise<void> {
     this.assertOwnerId(hostId)
     delete this.data.entries[`${hostId}:${kind}`]
-    await this.persist()
+    await this.persist(fromSync)
   }
 
-  async removeHost(hostId: string): Promise<void> {
+  async removeHost(hostId: string, fromSync = false): Promise<void> {
     this.assertOwnerId(hostId)
     for (const k of Object.keys(this.data.entries)) {
       if (k.startsWith(`${hostId}:`)) delete this.data.entries[k]
     }
-    await this.persist()
+    await this.persist(fromSync)
   }
 
   async copyHost(fromId: string, toId: string): Promise<void> {

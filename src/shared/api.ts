@@ -31,6 +31,7 @@ import type {
   TransferInfo
 } from './types'
 import type { UpdateInfo } from './updateCheck'
+import type { TransferOptions } from './transferNames'
 
 export type Unsubscribe = () => void
 
@@ -58,7 +59,7 @@ export interface SSHbarApi {
 
   secrets: {
     backend(): Promise<SecretBackendInfo>
-    set(hostId: string, kind: SecretKind, value: string): Promise<void>
+    set(hostId: string, kind: SecretKind, value: string, phoneOnly?: boolean): Promise<void>
     has(hostId: string): Promise<Record<SecretKind, boolean>>
     remove(hostId: string, kind: SecretKind): Promise<void>
   }
@@ -140,8 +141,8 @@ export interface SSHbarApi {
     mkdir(sessionId: string, path: string): Promise<void>
     rename(sessionId: string, from: string, to: string): Promise<void>
     remove(sessionId: string, paths: string[]): Promise<void>
-    download(sessionId: string, remotePaths: string[], localDir: string): Promise<string[]>
-    upload(sessionId: string, localPaths: string[], remoteDir: string): Promise<string[]>
+    download(sessionId: string, remotePaths: string[], localDir: string, options?: TransferOptions): Promise<string[]>
+    upload(sessionId: string, localPaths: string[], remoteDir: string, options?: TransferOptions): Promise<string[]>
     cancelTransfer(transferId: string): Promise<void>
     clearTransfers(sessionId: string): Promise<void>
     onTransfer(cb: (t: TransferInfo) => void): Unsubscribe

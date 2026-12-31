@@ -695,6 +695,11 @@ export class SshSession {
 
   // ---------- SFTP ----------
 
+  /** A reconnect may reuse a tab after its saved host or login has changed. */
+  get editTarget(): string {
+    return JSON.stringify([this.host.id, this.host.hostname, this.host.port, this.username, this.jump?.editTarget])
+  }
+
   /** Shared SFTP channel used for browsing and small operations. */
   sftp(): Promise<SFTPWrapper> {
     if (this.closed) return Promise.reject(new Error('Not connected'))
@@ -755,20 +760,22 @@ export class SshSession {
   }
 
   private teardown(): void {
-    this.forwardMgr?.stopAll()
-    this.jump?.close('Tunnel closed')
-    try {
-      this.statsChannel?.close()
-    } catch {
-      /* ignore */
+    // A failed cleanup must not prevent the remaining resources from closing or
+    // suppress the closed event that triggers reconnect.
+    for (const release of [
+      () => this.forwardMgr?.dispose(),
+      () => this.jump?.close('Tunnel closed'),
+      () => this.statsChannel?.close(),
+      () => this.shell?.close(),
+      () => this.client.end(),
+      () => this.sock?.destroy()
+    ]) {
+      try {
+        release()
+      } catch {
+        /* transport may already be gone */
+      }
     }
-    try {
-      this.shell?.close()
-    } catch {
-      /* ignore */
-    }
-    this.client.end()
-    this.sock?.destroy()
   }
 
   get isClosed(): boolean {

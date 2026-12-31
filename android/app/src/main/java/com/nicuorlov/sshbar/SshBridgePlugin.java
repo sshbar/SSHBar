@@ -102,7 +102,8 @@ public class SshBridgePlugin extends Plugin {
     private final Map<String, Conn> conns = new ConcurrentHashMap<>();
     /** In-flight sshOpen connections, so sshClose can abort them before they finish connecting. */
     private final Map<String, SSHClient> openingConns = new ConcurrentHashMap<>();
-    private final Set<String> cancelledOpens = ConcurrentHashMap.newKeySet();
+    // Register before dispatch so sshClose can also cancel a queued open. Connection ids are unique per attempt.
+    private final Set<String> pendingOpens = ConcurrentHashMap.newKeySet();
     private final Map<String, KbdPending> kbdAnswers = new ConcurrentHashMap<>();
     /** Raw byte streams (remote desktop): a command's stdin/stdout or a direct-tcpip channel. */
     private final Map<String, Stream> streams = new ConcurrentHashMap<>();
@@ -319,6 +320,31 @@ public class SshBridgePlugin extends Plugin {
     @PluginMethod
     public void secureRemove(PluginCall call) {
         prefs().edit().remove(call.getString("key", "")).apply();
+        call.resolve();
+    }
+
+    /** One-time move of encrypted host overrides. Commit the marker with the
+     * moves so later syncs cannot turn imported values into new overrides. */
+    @PluginMethod
+    public void isolatePhoneSecrets(PluginCall call) {
+        SharedPreferences p = prefs();
+        final String marker = "__isolated_phone_secrets_v1__";
+        if (!p.contains(marker)) {
+            SharedPreferences.Editor edit = p.edit();
+            JSArray keys = call.getArray("keys");
+            if (keys == null) {
+                call.reject("Missing host keys");
+                return;
+            }
+            for (int i = 0; i < keys.length(); i++) {
+                String key = keys.optString(i, "");
+                if (!key.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}:(password|key|passphrase)")) continue;
+                String value = p.getString(key, null);
+                if (value == null || p.contains("phone:" + key)) continue;
+                edit.putString("phone:" + key, value).remove(key);
+            }
+            edit.putBoolean(marker, true).apply();
+        }
         call.resolve();
     }
 
@@ -590,7 +616,10 @@ public class SshBridgePlugin extends Plugin {
                 if (!t.isEmpty()) knownTypes.add(t);
             }
         }
-        cancelledOpens.remove(id);
+        if (id.isEmpty() || conns.containsKey(id) || !pendingOpens.add(id)) {
+            call.reject("Invalid connection id");
+            return;
+        }
         pool.execute(() -> {
             final PublicKey[] seen = new PublicKey[1];
             final byte[][] seenBlob = new byte[1][];
@@ -598,7 +627,7 @@ public class SshBridgePlugin extends Plugin {
             DirectConnection dc = null;
             openingConns.put(id, client);
             try {
-                if (cancelledOpens.contains(id)) throw new IllegalStateException("Cancelled");
+                if (!pendingOpens.contains(id)) throw new IllegalStateException("Cancelled");
                 client.setConnectTimeout(15000);
                 client.addHostKeyVerifier(new HostKeyVerifier() {
                     @Override
@@ -625,7 +654,7 @@ public class SshBridgePlugin extends Plugin {
                     client.connect(host, port);
                 }
                 if (seen[0] == null || seenBlob[0] == null) throw new IllegalStateException("Server sent no host key");
-                if (cancelledOpens.remove(id)) throw new IllegalStateException("Cancelled");
+                if (!pendingOpens.contains(id)) throw new IllegalStateException("Cancelled");
                 client.getConnection().getKeepAlive().setKeepAliveInterval(15);
                 byte[] blob = seenBlob[0];
                 String fp = Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(blob), Base64.NO_WRAP | Base64.NO_PADDING);
@@ -637,7 +666,7 @@ public class SshBridgePlugin extends Plugin {
                 final Conn c = new Conn(client);
                 Conn prev = conns.put(id, c);
                 if (prev != null) closeQuietly(prev);
-                if (cancelledOpens.remove(id)) {
+                if (!pendingOpens.contains(id)) {
                     conns.remove(id, c);
                     throw new IllegalStateException("Cancelled");
                 }
@@ -659,6 +688,7 @@ public class SshBridgePlugin extends Plugin {
                 call.reject(friendly(e, host, port));
             } finally {
                 openingConns.remove(id, client);
+                pendingOpens.remove(id);
             }
         });
     }
@@ -1120,7 +1150,7 @@ public class SshBridgePlugin extends Plugin {
     @PluginMethod
     public void sshClose(PluginCall call) {
         final String id = call.getString("id", "");
-        cancelledOpens.add(id);
+        pendingOpens.remove(id);
         final SSHClient opening = openingConns.remove(id);
         final Conn c = conns.remove(id);
         for (Map.Entry<String, KbdPending> e : kbdAnswers.entrySet()) {
@@ -1167,6 +1197,7 @@ public class SshBridgePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        pendingOpens.clear();
         final List<Conn> toClose = new ArrayList<>(conns.values());
         conns.clear();
         for (KbdPending p : kbdAnswers.values()) p.future.complete(null);

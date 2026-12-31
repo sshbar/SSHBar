@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DirListing } from '../../../shared/types'
+import { downloadName, transferConflicts, type TransferOptions } from '../../../shared/transferNames'
 import { api } from '../api'
 import { useStore } from '../store'
 import { errorText } from '../format'
 import { FilePane, type FileSource } from './FilePane'
 import { TransfersList } from './TransfersList'
-import { ConfirmDialog } from './Modal'
+import { Modal } from './Modal'
 
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p
 const posixJoin = (dir: string, name: string): string => (dir.endsWith('/') ? dir + name : `${dir}/${name}`)
 
 export function FileManager({ sessionId, connected }: { sessionId: string; connected: boolean }) {
@@ -17,7 +17,13 @@ export function FileManager({ sessionId, connected }: { sessionId: string; conne
   const [remoteKey, setRemoteKey] = useState(0)
   const local = useRef<DirListing | null>(null)
   const remote = useRef<DirListing | null>(null)
-  const [confirm, setConfirm] = useState<null | { names: string[]; run: () => void }>(null)
+  const [confirm, setConfirm] = useState<null | {
+    names: string[]
+    example: string
+    keepBoth: () => void
+    replace?: () => void
+    skip?: () => void
+  }>(null)
 
   const onError = useCallback((msg: string) => toast('error', msg), [toast])
 
@@ -25,17 +31,31 @@ export function FileManager({ sessionId, connected }: { sessionId: string; conne
     (direction: 'upload' | 'download', paths: string[]) => {
       const target = direction === 'upload' ? remote.current : local.current
       if (!target) return
-      const existing = new Set(target.entries.map((e) => e.name))
-      const clashes = paths.map(baseName).filter((n) => existing.has(n))
-      const run = (): void => {
+      const download = direction === 'download'
+      const names = paths.map((path) => {
+        const separators = !download && api.platform === 'win32' ? /[\\/]/ : /\//
+        const name = path.split(separators).filter(Boolean).pop() ?? path
+        return download ? downloadName(name, api.platform) : name
+      })
+      const plan = transferConflicts(names, target.entries.map((e) => e.name), download ? api.platform : 'posix')
+      const clashes = names.filter((_, i) => plan.conflicts[i])
+      const run = (sources: string[], options?: TransferOptions): void => {
+        setConfirm(null)
         const p =
           direction === 'upload'
-            ? api.sftp.upload(sessionId, paths, target.path)
-            : api.sftp.download(sessionId, paths, target.path)
+            ? api.sftp.upload(sessionId, sources, target.path, options)
+            : api.sftp.download(sessionId, sources, target.path, options)
         p.catch((e) => toast('error', errorText(e)))
       }
-      if (clashes.length) setConfirm({ names: clashes, run })
-      else run()
+      if (!clashes.length) return run(paths)
+      const remaining = paths.filter((_, i) => !plan.conflicts[i])
+      setConfirm({
+        names: clashes,
+        example: plan.saveAs.find((name, i) => name !== names[i])!,
+        keepBoth: () => run(paths, { saveAs: plan.saveAs }),
+        replace: plan.canReplace ? () => run(paths, { replaceNames: clashes }) : undefined,
+        skip: remaining.length ? () => run(remaining) : undefined
+      })
     },
     [sessionId, toast]
   )
@@ -118,31 +138,30 @@ export function FileManager({ sessionId, connected }: { sessionId: string; conne
       </div>
       <TransfersList sessionId={sessionId} />
       {confirm && (
-        <ConfirmDialog
-          title="Replace existing files?"
-          confirmLabel="Replace"
-          danger
-          message={
+        <Modal
+          title="File name conflict"
+          onClose={() => setConfirm(null)}
+          footer={
             <>
-              {confirm.names.length === 1 ? (
-                <>
-                  <b>{confirm.names[0]}</b> already exists
-                </>
-              ) : (
-                <>
-                  {confirm.names.length} items already exist ({confirm.names.slice(0, 3).join(', ')}
-                  {confirm.names.length > 3 ? ', …' : ''})
-                </>
-              )}{' '}
-              in the destination. Files with the same name will be overwritten.
+              <button className="btn" onClick={() => setConfirm(null)}>Cancel</button>
+              {confirm.skip && <button className="btn" onClick={confirm.skip}>Skip conflicts</button>}
+              <button className="btn primary" onClick={confirm.keepBoth} autoFocus>Keep both</button>
+              {confirm.replace && <button className="btn danger" onClick={confirm.replace}>Replace</button>}
             </>
           }
-          onClose={() => setConfirm(null)}
-          onConfirm={() => {
-            confirm.run()
-            setConfirm(null)
-          }}
-        />
+        >
+          <div className="confirm-msg">
+            {confirm.replace ? (
+              <>
+                {confirm.names.length === 1 ? <><b>{confirm.names[0]}</b> already exists</> : <>{confirm.names.length} items already exist</>} in the destination.
+                Replacing merges folders and overwrites files with matching names.
+              </>
+            ) : (
+              <>Multiple selected items would use the same name in the destination.</>
+            )}{' '}
+            Choose <b>Keep both</b> to number incoming copies, for example <b>{confirm.example}</b>.
+          </div>
+        </Modal>
       )}
     </div>
   )

@@ -1,6 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import { decodePayload, encodePayload, mergeHosts } from '../src/main/sync'
-import { sanitizeHost } from '../src/main/store/hosts'
+import { mkdtempSync, readFileSync, renameSync, truncateSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { decodePayload, encodePayload, mergeHosts, syncHosts } from '../src/main/sync'
+import { ProtonPass } from '../src/main/protonpass'
+import { HostStore, sanitizeHost } from '../src/main/store/hosts'
+import { SettingsStore } from '../src/main/store/settings'
+import { SnippetStore } from '../src/main/store/snippets'
+import { writeText } from '../src/main/store/jsonFile'
 import type { Host } from '../src/shared/types'
 
 const h = (id: string, updatedAt: number, label = id): Host => sanitizeHost({ id, hostname: `${id}.example`, label, updatedAt, createdAt: 1 })
@@ -52,9 +59,6 @@ describe('size limits on synced data', () => {
   })
 
   it('refuses a sync file larger than 32 MB before reading it', async () => {
-    const { mkdtempSync, truncateSync, writeFileSync } = await import('node:fs')
-    const { tmpdir } = await import('node:os')
-    const { join } = await import('node:path')
     const { FileSync, MAX_SYNC_FILE_BYTES } = await import('../src/main/fileSync')
     const dir = mkdtempSync(join(tmpdir(), 'sb-big-'))
     const path = join(dir, 'sshbar-sync.json')
@@ -63,5 +67,74 @@ describe('size limits on synced data', () => {
     const sync = new FileSync({ hosts: {} as never, secrets: {} as never, settings: { get: () => ({ fileSync: {} }) } as never, snippets: {} as never, onStatus: () => undefined })
     await expect(sync.enable({ path, password: 'correct horse battery', includeSecrets: false, rememberPassword: false, create: false })).rejects.toThrow(/32 MB, too large/)
     sync.dispose()
+  })
+})
+
+describe('sync and persistence races', () => {
+  async function setup() {
+    const dir = mkdtempSync(join(tmpdir(), 'sb-sync-'))
+    const settings = new SettingsStore(dir)
+    const hosts = new HostStore(dir)
+    const snippets = new SnippetStore(dir)
+    await settings.update({ sync: { ...settings.get().sync, enabled: true, shareId: 'a', itemId: 'note' } })
+    await hosts.save(h('local', 1))
+    const pp = new ProtonPass(() => { throw new Error('Unexpected CLI call') })
+    vi.spyOn(pp, 'readField').mockResolvedValue(JSON.stringify({
+      hosts: [h('remote', 2)],
+      snippets: [{ id: 'r', name: 'remote', command: 'ls', createdAt: 2, updatedAt: 2 }]
+    }))
+    const write = vi.spyOn(pp, 'writeField').mockResolvedValue(undefined)
+    return { dir, settings, hosts, snippets, write, sync: () => syncHosts(pp, hosts, settings, snippets) }
+  }
+
+  it('merges edits during a Proton Pass write and includes them in the note', async () => {
+    const { dir, hosts, snippets, write, sync } = await setup()
+    write.mockImplementationOnce(async () => {
+      await hosts.save(h('late', 3))
+      await snippets.save({ name: 'late', command: 'pwd' })
+    })
+    expect((await sync()).ok).toBe(true)
+    const note = decodePayload(write.mock.lastCall![3])
+    expect(note.hosts.map((x) => x.id).sort()).toEqual(['late', 'local', 'remote'])
+    expect(note.snippets.map((x) => x.name).sort()).toEqual(['late', 'remote'])
+    expect(new HostStore(dir).list()).toEqual(note.hosts)
+    expect(new SnippetStore(dir).list()).toEqual(note.snippets)
+  })
+
+  it.each([true, false])('keeps the new vault settings after an obsolete write (success=%s)', async (success) => {
+    const { settings, write, hosts, sync } = await setup()
+    const next = { ...settings.get().sync, enabled: false, shareId: 'b', itemId: '' }
+    write.mockImplementationOnce(async () => {
+      await settings.update({ sync: next })
+      if (!success) throw new Error('Error from the old vault')
+    })
+    expect((await sync()).ok).toBe(false)
+    expect(settings.get().sync).toEqual(next)
+    expect(hosts.get('remote')).toBeUndefined()
+  })
+
+  it('checks for a queued edit before installing the merged host list', async () => {
+    const { hosts, write, sync } = await setup()
+    let pending: Promise<void> | undefined
+    write.mockImplementationOnce(async () => {
+      pending = hosts.remove('local')
+    })
+    expect((await sync()).ok).toBe(true)
+    await pending
+    expect(hosts.list().map((x) => x.id)).toEqual(['remote'])
+    expect(hosts.tombstones().local).toBeGreaterThan(0)
+  })
+
+  it('reports a failed write only to the caller and lets the next write succeed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sb-write-'))
+    const blocked = join(dir, 'folder')
+    writeFileSync(blocked, 'a file')
+    const path = join(blocked, 'value.json')
+    await expect(writeText(path, 'first')).rejects.toThrow()
+    // Let a rejection from the internal queue surface before the next write.
+    await new Promise((resolve) => setImmediate(resolve))
+    renameSync(blocked, join(dir, 'moved'))
+    await writeText(path, 'second')
+    expect(readFileSync(path, 'utf8')).toBe('second')
   })
 })

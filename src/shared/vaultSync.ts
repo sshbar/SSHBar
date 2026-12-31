@@ -5,6 +5,7 @@ import type { Host, SecretKind, Snippet } from './types'
 import { sanitizeHost } from './hostModel'
 import { sanitizeSnippet } from './snippetModel'
 import { countDiff, mergeHosts, mergeRecords } from './merge'
+import { retryMerge, snapshot, type SyncStore } from './syncStore'
 
 export const VAULT_FORMAT = 'sshbar-vault'
 /** Files written before the app was renamed from SSHBuddy still open (and are rewritten in the new format). */
@@ -228,8 +229,8 @@ export interface VaultCodec<K> {
 }
 
 export interface VaultStores {
-  hosts: { list(): Host[]; tombstones(): Record<string, number>; replaceAll(hosts: Host[], deleted: Record<string, number>): Promise<void> }
-  snippets?: { list(): Snippet[]; tombstones(): Record<string, number>; replaceAll(items: Snippet[], deleted: Record<string, number>): Promise<void> }
+  hosts: SyncStore<Host>
+  snippets?: SyncStore<Snippet>
   secrets: {
     getAll(hostId: string): Promise<HostSecrets>
     /** kinds saved for the host that can't be decrypted any more (keychain reset, restored backup) */
@@ -261,20 +262,24 @@ export interface VaultSyncResult {
 
 const KINDS: SecretKind[] = ['password', 'key', 'passphrase']
 
-/**
- * One sync round: decrypt the file, merge it with the local stores (per-record last-writer-wins,
- * deletions propagate, secrets follow the winning version of each host), apply the result locally
- * and produce the new file content.
- */
-export async function syncVault<K>(opts: {
+interface VaultSyncOptions<K> {
   text: string | undefined
   codec: VaultCodec<K>
   stores: VaultStores
   includeSecrets: boolean
   rekey?: { kdf: KdfParams; key: K }
   now?: number
-}): Promise<VaultSyncResult> {
-  const { codec, stores } = opts
+  /** Throw if the user disconnected this sync file while the merge was running. */
+  checkTarget?: () => void
+}
+
+/**
+ * One sync round: decrypt the file, merge it with the local stores (per-record last-writer-wins,
+ * deletions propagate, secrets follow the winning version of each host), apply the result locally
+ * and produce the new file content.
+ */
+export async function syncVault<K>(opts: VaultSyncOptions<K>): Promise<VaultSyncResult> {
+  const { codec } = opts
   const at = opts.now ?? Date.now()
   let remote: VaultPayload = normalizePayload({})
   let kdf: KdfParams
@@ -290,12 +295,18 @@ export async function syncVault<K>(opts: {
     key = await codec.keyFor(kdf)
   }
 
+  return retryMerge(() => mergeVault(opts, remote, at, key, kdf))
+}
+
+async function mergeVault<K>(opts: VaultSyncOptions<K>, remote: VaultPayload, at: number, key: K, kdf: KdfParams): Promise<VaultSyncResult> {
+  const { stores, codec, checkTarget } = opts
+  checkTarget?.()
   // Only a secret store we can read says anything about secrets. When it is unavailable (Linux
   // without a keyring) or an entry no longer decrypts, "nothing saved here" must not win over the
   // file: that would delete the passwords and keys on every other device.
   const include = opts.includeSecrets && (await stores.secrets.available())
-  const localHosts = stores.hosts.list()
-  const local = { hosts: localHosts, deleted: stores.hosts.tombstones() }
+  const { items: localHosts, deleted, check: checkHosts } = snapshot(stores.hosts, checkTarget)
+  const local = { hosts: localHosts, deleted }
   const mine: Record<string, HostSecrets> = Object.create(null)
   const unreadable: Record<string, SecretKind[]> = Object.create(null)
   if (include) {
@@ -308,8 +319,9 @@ export async function syncVault<K>(opts: {
   }
   const merged = mergeHosts(local, remote, at)
   const snipStore = stores.snippets
-  const localSnips = { items: snipStore?.list() ?? [], deleted: snipStore?.tombstones() ?? {} }
-  const snips = snipStore ? mergeRecords(localSnips, { items: remote.snippets, deleted: remote.snippetsDeleted }, at) : { items: remote.snippets, deleted: remote.snippetsDeleted }
+  const localSnips = snipStore && snapshot(snipStore, checkTarget)
+  const remoteSnips = { items: remote.snippets, deleted: remote.snippetsDeleted }
+  const snips = localSnips ? mergeRecords(localSnips, remoteSnips, at) : remoteSnips
 
   // secrets follow the winning version of each host; on a tie (same version) keep the union
   const localById = new Map(localHosts.map((h) => [h.id, h]))
@@ -344,12 +356,19 @@ export async function syncVault<K>(opts: {
     }
   }
 
-  // apply locally
-  const sameHosts = contentKey({ hosts: merged.hosts, deleted: merged.deleted, secrets: {} }) === contentKey({ hosts: local.hosts, deleted: local.deleted, secrets: {} })
-  if (!sameHosts) await stores.hosts.replaceAll(merged.hosts, merged.deleted)
-  if (snipStore && canon([snips.items.map((s) => `${s.id}@${s.updatedAt}`).sort(), Object.keys(snips.deleted).sort()]) !== canon([localSnips.items.map((s) => `${s.id}@${s.updatedAt}`).sort(), Object.keys(localSnips.deleted).sort()])) {
-    await snipStore.replaceAll(snips.items, snips.deleted)
+  // Check again after credential lookups and inside each store's write queue.
+  // Commit snippets first so a retry never sees hosts without their matching secrets.
+  checkHosts()
+  if (localSnips && snipStore) {
+    localSnips.check()
+    if (canon(snips) !== canon({ items: localSnips.items, deleted: localSnips.deleted })) {
+      await snipStore.replaceAll(snips.items, snips.deleted, localSnips.check)
+      checkHosts()
+    }
   }
+  const sameHosts = contentKey({ ...merged, secrets: {} }) === contentKey({ ...local, secrets: {} })
+  if (!sameHosts) await stores.hosts.replaceAll(merged.hosts, merged.deleted, checkHosts)
+  checkTarget?.()
   const mergedIds = new Set(merged.hosts.map((h) => h.id))
   for (const id of localById.keys()) if (!mergedIds.has(id)) await stores.secrets.removeHost(id)
   if (include) {

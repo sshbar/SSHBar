@@ -268,3 +268,103 @@ describe('sharing Proton Pass secrets with phones', () => {
     expect(phoneApplied.at(-1)).toEqual({})
   })
 })
+
+describe('edits during storage and sync', () => {
+  it('preserves both hosts when two saves overlap', async () => {
+    const { dir, hosts } = device()
+    await Promise.all(['one', 'two'].map((hostname) => hosts.save({ ...emptyHost(), hostname })))
+    expect(new HostStore(dir).list().map((h) => h.hostname).sort()).toEqual(['one', 'two'])
+  })
+
+  it('preserves both snippets when two saves overlap', async () => {
+    const { dir, snippets } = device()
+    await Promise.all(['one', 'two'].map((name) => snippets.save({ name, command: 'pwd' })))
+    expect(new SnippetStore(dir).list().map((s) => s.name).sort()).toEqual(['one', 'two'])
+  })
+
+  it('retains local edits made while merging a remote change', async () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'sb-merge-')), 'sync.json')
+    const a = device()
+    await a.hosts.save({ ...emptyHost(), hostname: 'remote.example' })
+    await a.snippets.save({ name: 'remote', command: 'pwd' })
+    const opts = { path, password: PASSWORD, includeSecrets: false, rememberPassword: false }
+    expect((await a.sync.enable({ ...opts, create: true })).ok).toBe(true)
+    a.sync.dispose()
+
+    const b = device()
+    // Simulate a local edit during the asynchronous credential lookup.
+    let edited = false
+    const sync = new FileSync({
+      hosts: b.hosts, snippets: b.snippets, settings: b.settings, secrets: b.secrets,
+      onStatus: () => undefined, kdfN: 2 ** 14,
+      passSecrets: () => ({
+        collect: async () => {
+          if (!edited) {
+            edited = true
+            await b.hosts.save({ ...emptyHost(), hostname: 'local.example' })
+            await b.snippets.save({ name: 'local', command: 'ls' })
+          }
+          return {}
+        }
+      })
+    })
+    devices.push(sync)
+    const initial = join(b.dir, 'initial.json')
+    expect((await sync.enable({ ...opts, path: initial, create: true })).ok).toBe(true)
+    writeFileSync(initial, readFileSync(path))
+    expect((await sync.setSharePassSecrets(true)).ok).toBe(true)
+    expect(edited).toBe(true)
+    expect.soft(new HostStore(b.dir).list().map((h) => h.hostname).sort()).toEqual(['local.example', 'remote.example'])
+    expect.soft(new SnippetStore(b.dir).list().map((s) => s.name).sort()).toEqual(['local', 'remote'])
+    const env = parseEnvelope(readFileSync(initial, 'utf8'))
+    const merged = decryptVault(env, await deriveKey(PASSWORD, env.kdf))
+    expect(merged.hosts.map((h) => h.hostname).sort()).toEqual(['local.example', 'remote.example'])
+    expect(merged.snippets.map((s) => s.name).sort()).toEqual(['local', 'remote'])
+  })
+
+  it('requires fresh consent before sharing Proton Pass copies with a new file', async () => {
+    const { dir, hosts, secrets, settings } = device()
+    await hosts.save({ ...emptyHost(), hostname: 'web.example', auth: {
+      ...emptyHost().auth, password: { source: 'protonpass', shareId: 'S', itemId: 'I' }
+    } })
+    const desktop = new FileSync({
+      hosts, secrets, settings, onStatus: () => undefined, kdfN: 2 ** 14,
+      passSecrets: () => ({ collect: async () => ({ 'S:I': { password: 'fixture' } }) })
+    })
+    devices.push(desktop)
+    const opts = { create: true, includeSecrets: false, rememberPassword: false }
+    expect((await desktop.enable({ ...opts, path: join(dir, 'a.json'), password: PASSWORD })).ok).toBe(true)
+    expect((await desktop.setSharePassSecrets(true)).ok).toBe(true)
+    await desktop.disable()
+    const path = join(dir, 'b.json')
+    const password = 'another test password'
+    expect((await desktop.enable({ ...opts, path, password })).ok).toBe(true)
+    const env = parseEnvelope(readFileSync(path, 'utf8'))
+    expect(decryptVault(env, await deriveKey(password, env.kdf)).passSecrets ?? {}).toEqual({})
+  })
+
+  it('stops a pending merge when the user disconnects the file', async () => {
+    const { dir, hosts, secrets, settings } = device()
+    const opts = { path: join(dir, 'sync.json'), password: PASSWORD, includeSecrets: false, rememberPassword: false, create: true }
+    const sync: FileSync = new FileSync({
+      hosts, secrets, settings, onStatus: () => undefined, kdfN: 2 ** 14,
+      passSecrets: () => ({
+        collect: async () => {
+          await sync.disable()
+          return {}
+        }
+      })
+    })
+    devices.push(sync)
+    expect((await sync.enable(opts)).ok).toBe(true)
+    const other = device()
+    await other.hosts.save({ ...emptyHost(), hostname: 'remote.example' })
+    await other.sync.enable({ ...opts, create: false })
+    other.sync.dispose()
+    const before = readFileSync(opts.path, 'utf8')
+    expect((await sync.setSharePassSecrets(true)).ok).toBe(false)
+    expect(hosts.list()).toEqual([])
+    expect(readFileSync(opts.path, 'utf8')).toBe(before)
+    expect(settings.get().fileSync).toMatchObject({ enabled: false, sharePassSecrets: false, lastError: '' })
+  })
+})

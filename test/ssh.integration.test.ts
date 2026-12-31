@@ -3,11 +3,11 @@
  *   SSHBAR_IT_KEYDIR=/path/with/id_plain,id_enc SSHBAR_IT_PORT=2222 npx vitest run test/ssh.integration.test.ts
  * (see scripts/it-server.sh for a disposable Docker server)
  */
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import type { Host, HostStats, PromptResponse, SecretKind, SessionEvent } from '../src/shared/types'
+import type { Host, HostStats, PromptResponse, SecretKind, SessionEvent, TransferInfo } from '../src/shared/types'
 import { sanitizeHost } from '../src/main/store/hosts'
 import { KnownHostsStore } from '../src/main/store/knownHosts'
 import { SshSession, type PromptInput, type SessionDeps } from '../src/main/ssh/session'
@@ -272,6 +272,52 @@ d('SSH session against a real server', () => {
 })
 
 d('SFTP and transfers', () => {
+  it('replaces only confirmed destinations in both directions, including empty files', async () => {
+    const t = harness({ auth: keyAuth() }, [trust])
+    void t.s.start(80, 24)
+    expect(await t.settled).toBe('connected')
+    const sftp = await t.s.sftp()
+    const dir = `${await remoteRealpath(sftp, '.')}/sb-overwrite-${Date.now()}`
+    await remoteMkdir(sftp, dir)
+    const local = mkdtempSync(join(tmpdir(), 'sb-replace-'))
+    const name = 'sample.txt'
+    const file = join(local, name)
+    const results = new Map<string, TransferInfo>()
+    const tm = new TransferManager(() => t.s, (info) => { results.set(info.id, info) })
+    const copy = async (direction: 'upload' | 'download', replace = false) => {
+      const up = direction === 'upload'
+      const [id] = tm.enqueue(t.s.id, direction, [up ? file : `${dir}/${name}`], up ? dir : local, replace ? { replaceNames: [name] } : undefined)
+      await waitFor(() => !!results.get(id)?.finishedAt)
+      return results.get(id)!
+    }
+    try {
+      writeFileSync(file, 'first', { mode: 0o640 })
+      expect(await copy('upload')).toMatchObject({ state: 'done' })
+      writeFileSync(file, 'second')
+      expect(await copy('upload')).toMatchObject({ state: 'error' })
+      expect(await copy('download')).toMatchObject({ state: 'error' })
+      expect(readFileSync(file, 'utf8')).toBe('second')
+      expect(await copy('download', true)).toMatchObject({ state: 'done' })
+      expect(readFileSync(file, 'utf8')).toBe('first')
+      writeFileSync(file, '')
+      expect(await copy('upload', true)).toMatchObject({ state: 'done' })
+      const { entries } = await remoteList(sftp, dir)
+      expect(entries).toMatchObject([{ name, size: 0 }])
+      if (process.platform !== 'win32') expect(entries[0].mode & 0o777).toBe(statSync(file).mode & 0o777)
+      writeFileSync(file, 'third')
+      expect(await copy('download', true)).toMatchObject({ state: 'done' })
+      expect(readFileSync(file, 'utf8')).toBe('')
+      expect(readdirSync(local)).toEqual([name])
+      const [numbered] = tm.enqueue(t.s.id, 'upload', [file], dir, { saveAs: ['sample (2).txt'] })
+      await waitFor(() => !!results.get(numbered)?.finishedAt)
+      expect(results.get(numbered)).toMatchObject({ state: 'done', name: 'sample (2).txt' })
+      expect((await remoteList(sftp, dir)).entries.map((entry) => entry.name).sort()).toEqual(['sample (2).txt', name])
+    } finally {
+      await remoteRemove(sftp, dir)
+      t.s.close()
+    }
+  })
+
   it('lists, creates, uploads, downloads, renames and deletes', async () => {
     const kh = new KnownHostsStore(mkdtempSync(join(tmpdir(), 'sb-kh2-')), [])
     const t = harness({ auth: { method: 'key', key: { source: 'file', path: join(KEYDIR!, 'id_plain') } } as Host['auth'] }, [trust], {
@@ -464,6 +510,20 @@ dj('port forwarding', () => {
     expect(out).toBe('pong ping')
     echo.close()
     t.s.close()
+  })
+
+  it('reports one lost connection and releases local listeners when a remote forward drops', async () => {
+    const t = await connected()
+    const fwd = { label: '', bindAddress: '127.0.0.1', bindPort: 0, destHost: '127.0.0.1', destPort: 2222, autoStart: false }
+    const remote = await t.s.startForward({ ...fwd, id: 'remote', type: 'remote' })
+    const local = await t.s.startForward({ ...fwd, id: 'local', type: 'local' })
+    expect(remote.status).toBe('active')
+    expect(local.status).toBe('active')
+    ;(t.s as unknown as { sock: { destroy(): void } }).sock.destroy()
+    await waitFor(() => t.events.some((e) => e.type === 'closed'))
+    await expect(firstLine(local.boundPort!)).rejects.toThrow()
+    expect(t.s.listForwards()).toEqual([])
+    expect(t.events.filter((e) => e.type === 'closed')).toEqual([expect.objectContaining({ lost: true })])
   })
 
   it('dynamic forward (-D) is a working SOCKS5 proxy with server-side name resolution', async () => {
